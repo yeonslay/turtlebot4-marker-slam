@@ -1,0 +1,41 @@
+# Reconstruction from the supplied plan/photos; dimensions below are in metres.
+# 20.150 and 11.350 are readable overall reference dimensions, not a surveyed clear area.
+scenario: demo_room
+scenes:
+  demo_room:
+    description: Photo/plan-inspired demo room, painted track and protruding perimeter columns
+    room_size: [20.15, 11.35]
+    appearance: demo_room
+    wall_height: 3.2  # Estimated from photos; no vertical dimension supplied.
+    wall_color: '.90 .89 .86 1'
+    floor_color: '.63 .62 .59 1'
+    partition_color: '.91 .90 .87 1'
+    reconstruction_notes:
+      - Column centres and right-wall step traced approximately from the plan.
+      - Column width 0.62 and protrusion 0.65 are approximate; height is estimated.
+      - Track width 0.845 and white line width 0.015 follow the drawing annotations.
+      - Fourteen tables follow the supplied 5 / 4 / 5 row diagram.
+      - Middle row has two touching 3+5-seat-length pairs, separated by a central aisle.
+      - Seat pitch 0.60, table width 0.70 and tabletop height 0.75 are estimated.
+      - Seat counts define table dimensions only; no chairs are present.
+      - Southern column projections are outside the main wall line, as drawn.
+      - Glass appearance is visual only; windows retain solid wall collision and LiDAR returns.
+      - Markers are not placed in this architectural preview.
+    randomization: {enabled: false}
+    robot_spawn: {x: -8.4, y: -3.7, yaw: 1.5707963267948966}
+    partitions:
+      - {name: column_nw, x: -9.72, y: 5.35, sx: 0.62, sy: 0.65, height: 3.2, yaw: 0.0}
+      - {name: column_nc, x: -1.87, y: 5.35, sx: 0.55, sy: 0.65, height: 3.2, yaw: 0.0}
+      - {name: column_ne, x: 5.98, y: 5.35, sx: 0.55, sy: 0.65, height: 3.2, yaw: 0.0}
+      - {name: column_sw, x: -9.72, y: -5.95, sx: 0.62, sy: 0.65, height: 3.2, yaw: 0.0}
+      - {name: column_sc, x: -1.87, y: -5.95, sx: 0.55, sy: 0.65, height: 3.2, yaw: 0.0}
+      - {name: column_se, x: 5.98, y: -5.95, sx: 0.55, sy: 0.65, height: 3.2, yaw: 0.0}
+      - {name: east_wall_step, x: 9.875, y: 1.225, sx: 0.40, sy: 8.90, height: 3.2, yaw: 0.0}
+    obstacles: []
+    furniture:
+      seat_pitch: 0.60
+      table_width: 0.70
+      tabletop_height: 0.75
+      wood_bounds: [-7.52, 5.61, -4.24, 3.44]
+      edge_margin: 0.30
+    targets: []

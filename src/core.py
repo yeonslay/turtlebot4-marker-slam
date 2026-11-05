@@ -1,0 +1,925 @@
+"""ROS-independent geometry, target filtering, and exploration algorithms."""
+from collections import deque
+from dataclasses import dataclass, field
+import math
+
+import numpy as np
+from scipy import ndimage
+
+
+def rotation(q):
+    x, y, z, w = np.asarray(q, dtype=float) / np.linalg.norm(q)
+    return np.array([
+        [1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
+        [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)],
+        [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)],
+    ])
+
+
+def transform(points, translation, quaternion):
+    return np.asarray(points) @ rotation(quaternion).T + np.asarray(translation)
+
+
+def depth_point(depth, corners, camera_matrix, scale, min_depth, max_depth):
+    """Median valid depth inside an inset polygon; depth must be RGB-aligned."""
+    import cv2
+    center = np.mean(corners, axis=0)
+    polygon = np.rint(center + 0.55*(corners-center)).astype(np.int32)
+    mask = np.zeros(depth.shape, np.uint8)
+    cv2.fillConvexPoly(mask, polygon, 1)
+    values = depth[mask.astype(bool)].astype(float)*scale
+    valid = values[np.isfinite(values) & (values >= min_depth) & (values <= max_depth)]
+    if len(valid) < 8 or len(valid) < 0.4*len(values):
+        return None
+    z = float(np.median(valid))
+    if float(np.median(np.abs(valid-z))) > 0.08*z:
+        return None
+    ray = np.linalg.solve(camera_matrix, [center[0], center[1], 1.0])
+    return ray*(z/ray[2])
+
+
+def lidar_intersection(ray_origin, ray_direction, scan_points, max_angle=0.10):
+    """Intersect camera bearing with a local vertical surface from 2D laser points.
+
+    All input coordinates are in base_link, whose z axis must be vertical.
+    A local line is fitted only to a contiguous scan cluster in the bearing cone.
+    """
+    points = np.asarray(scan_points)
+    if len(points) < 4:
+        return None
+    direction = np.asarray(ray_direction)[:2]
+    norm = np.linalg.norm(direction)
+    if norm < 1e-6:
+        return None
+    direction = direction/norm
+    origin = np.asarray(ray_origin)[:2]
+    delta = points[:, :2]-origin
+    along = delta @ direction
+    across = delta[:, 0]*direction[1]-delta[:, 1]*direction[0]
+    selected = np.flatnonzero((along > 0.15) &
+                             (np.abs(np.arctan2(across, along)) < max_angle))
+    if len(selected) < 4:
+        return None
+    # Do not fit across separate objects or a missing-scan gap.
+    breaks = np.flatnonzero((np.diff(selected) > 1) |
+                           (np.linalg.norm(np.diff(points[selected, :2], axis=0), axis=1) > .15))+1
+    groups = [g for g in np.split(selected, breaks) if len(g) >= 4]
+    candidates = []
+    for group in groups:
+        p = points[group, :2]
+        center = p.mean(axis=0)
+        _, _, vt = np.linalg.svd(p-center, full_matrices=False)
+        tangent, normal = vt
+        if np.sqrt(np.mean(((p-center) @ normal)**2)) > .035:
+            continue
+        denominator = float(direction @ normal)
+        if abs(denominator) < .2:
+            continue
+        distance = float((center-origin) @ normal)/denominator
+        hit = origin + distance*direction
+        extent = (p-center) @ tangent
+        offset = float((hit-center) @ tangent)
+        if distance <= 0 or offset < extent.min()-.04 or offset > extent.max()+.04:
+            continue
+        candidates.append((distance, hit))
+    if not candidates:
+        return None
+    _, hit = min(candidates, key=lambda item: item[0])
+    return np.array([hit[0], hit[1], 0.0])
+
+
+@dataclass
+class Grid:
+    cells: np.ndarray
+    resolution: float
+    origin: tuple
+
+    def world(self, row, col):
+        x, y = (col+.5)*self.resolution, (row+.5)*self.resolution
+        ox, oy, yaw = self.origin
+        c, s = math.cos(yaw), math.sin(yaw)
+        return np.array([ox+c*x-s*y, oy+s*x+c*y])
+
+    def index(self, x, y):
+        ox, oy, yaw = self.origin
+        c, s = math.cos(yaw), math.sin(yaw)
+        dx, dy = x-ox, y-oy
+        return math.floor((-s*dx+c*dy)/self.resolution), math.floor((c*dx+s*dy)/self.resolution)
+
+    def inside(self, row, col):
+        return 0 <= row < self.cells.shape[0] and 0 <= col < self.cells.shape[1]
+
+    def observed_free(self,polygon):
+        """Fill unknown cells inside a recent LiDAR free-space polygon, preserving obstacles."""
+        import cv2
+        points = np.int32([self.index(*p)[::-1] for p in polygon])
+        inside = np.zeros(self.cells.shape,dtype=np.uint8)
+        cv2.fillPoly(inside,[points],1)
+        cells = self.cells.copy()
+        cells[inside.astype(bool) & (cells < 0)] = 0
+        return Grid(cells,self.resolution,self.origin)
+
+    def reachable(self, robot, clearance, minimum_clearance=.23):
+        free = (self.cells >= 0) & (self.cells <= 25)
+        # Padding makes the map edge an obstacle as well as occupied/unknown cells.
+        distance = ndimage.distance_transform_edt(np.pad(free, 1))[1:-1, 1:-1]
+        safe = free & (distance*self.resolution >= clearance)
+        row, col = self.index(*robot)
+        if not self.inside(row, col):
+            return safe, np.full(safe.shape, np.inf)
+        traversable = safe.copy()
+        if not safe[row,col]:
+            # Connect only this start to the normal safe region. The rest of the
+            # map retains 0.30m clearance; never globally shrink obstacles.
+            hard = free & (distance*self.resolution >= min(clearance,minimum_clearance))
+            if not hard[row,col]:
+                return safe,np.full(safe.shape,np.inf)
+            queue = deque([(row,col)])
+            previous = {(row,col):None}
+            endpoint = None
+            while queue:
+                r,c = queue.popleft()
+                if safe[r,c]:
+                    endpoint = (r,c)
+                    break
+                for nr,nc in ((r-1,c),(r+1,c),(r,c-1),(r,c+1)):
+                    if not self.inside(nr,nc) or (nr,nc) in previous or not hard[nr,nc]:
+                        continue
+                    if math.hypot(nr-row,nc-col)*self.resolution > 1.0:
+                        continue
+                    # Recovery must not move closer to an obstacle/unknown area.
+                    if distance[nr,nc]+1e-8 < distance[r,c]:
+                        continue
+                    previous[nr,nc] = (r,c)
+                    queue.append((nr,nc))
+            if endpoint is None:
+                return safe,np.full(safe.shape,np.inf)
+            while endpoint is not None:
+                traversable[endpoint] = True
+                endpoint = previous[endpoint]
+        distances = np.full(safe.shape, np.inf)
+        distances[row, col] = 0
+        queue = deque([(row, col)])
+        # Four-connected paths avoid diagonal corner cutting.
+        while queue:
+            r, c = queue.popleft()
+            for nr, nc in ((r-1,c), (r+1,c), (r,c-1), (r,c+1)):
+                if self.inside(nr, nc) and traversable[nr,nc] and np.isinf(distances[nr,nc]):
+                    distances[nr,nc] = distances[r,c]+self.resolution
+                    queue.append((nr,nc))
+        return safe, distances
+
+    def line_clear(self, start, target, allow_unknown=False):
+        a, b = np.array(start), np.array(target)
+        n = max(2, int(np.linalg.norm(b-a)/self.resolution)*2)
+        # Last cell may be the wall carrying the marker.
+        for p in np.linspace(a,b,n)[:-2]:
+            r,c = self.index(*p)
+            if not self.inside(r,c) or (self.cells[r,c] < 0 and not allow_unknown) or self.cells[r,c] > 25:
+                return False
+        return True
+
+
+def choose_goal(grid, robot, clearance, visited=(), blocked=(), target=None,reachability=None,seen_from=None,view_blocked=()):
+    """Returns x,y,yaw,kind; fallback coverage samples previously unseen viewpoints."""
+    safe, distances = grid.reachable(robot, clearance) if reachability is None else reachability
+    reachable = safe & np.isfinite(distances)
+    if not reachable.any():
+        return None
+    rows, cols = np.where(reachable)
+    # Thin to ~25 cm candidates to bound scoring cost.
+    stride = max(1, round(.25/grid.resolution))
+    keep = (rows % stride == 0) & (cols % stride == 0)
+    rows, cols = rows[keep], cols[keep]
+    if not len(rows):
+        return None
+    points = np.array([grid.world(r,c) for r,c in zip(rows,cols)])
+    valid = distances[rows,cols] >= .35
+    for p in blocked:
+        valid &= np.linalg.norm(points-np.asarray(p), axis=1) > .65
+    if target is not None:
+        delta = np.asarray(target)-points
+        ranges = np.linalg.norm(delta, axis=1)
+        valid &= (ranges >= .75) & (ranges <= 1.6)
+        for point in view_blocked:
+            valid &= np.linalg.norm(points-np.asarray(point),axis=1)>.30
+        score = distances[rows,cols] + 2*np.abs(ranges-1.2)
+        if seen_from is not None:
+            visible_side = np.asarray(seen_from)[:2]-target
+            alignment = ((points-np.asarray(target)) @ visible_side)/np.maximum(ranges*np.linalg.norm(visible_side),.001)
+            valid &= alignment>.25
+            # Keep the proven sightline and take the shortest useful approach.
+            # A larger lateral move can put a thin table leg in front of the tag.
+            score = distances[rows,cols]+2*np.abs(ranges-1.6)+4*(1-alignment)
+            order = np.lexsort((score,alignment<.9))
+        else:
+            order = np.argsort(score)
+        for i in order:
+            # Only a measured marker gets endpoint tolerance: the occupied cell
+            # carrying its paper is not an intervening obstacle. Keep the goal
+            # itself collision-free, and remain on the side it was observed from.
+            endpoint = (np.asarray(target)-.15*delta[i]/max(ranges[i],.001)
+                        if seen_from is not None else target)
+            if valid[i] and grid.line_clear(points[i],endpoint):
+                return (*points[i], math.atan2(delta[i,1],delta[i,0]), 'approach')
+        return None
+    unknown = grid.cells < 0
+    free = (grid.cells >= 0) & (grid.cells <= 25)
+    frontier = free & ndimage.binary_dilation(unknown)
+    labels, count = ndimage.label(frontier)
+    best = None
+    for label in range(1,count+1):
+        fr, fc = np.where(labels == label)
+        if len(fr) < 3:
+            continue
+        center = grid.world(float(np.mean(fr)),float(np.mean(fc)))
+        ranges = np.linalg.norm(points-center,axis=1)
+        candidates = valid & (ranges < 1.3)
+        # Recently observed locations are de-prioritized, not permanently banned.
+        penalty = np.zeros(len(points))
+        for p in visited:
+            penalty += 3*np.exp(-np.linalg.norm(points-np.asarray(p),axis=1)**2/.5)
+        score = distances[rows,cols] + 2*ranges + penalty - .1*min(len(fr),30)
+        score[~candidates] = np.inf
+        i = int(np.argmin(score))
+        if np.isfinite(score[i]) and (best is None or score[i] < best[0]):
+            delta = center-points[i]
+            best = (score[i], (*points[i],math.atan2(delta[1],delta[0]),'frontier'))
+    if best:
+        return best[1]
+    # No frontiers: observe reachable space not yet covered by a full scan.
+    for p in visited:
+        valid &= np.linalg.norm(points-np.asarray(p),axis=1) > 1.0
+    score = distances[rows,cols].copy()
+    score[~valid] = np.inf
+    i = int(np.argmin(score))
+    if np.isfinite(score[i]):
+        return (*points[i],0.0,'coverage')
+    return None
+
+
+def surface_samples(grid,box_faces=None,include_thin=False):
+    """Mapped wall segments plus inferred faces of small obstacles, in map coordinates."""
+    import cv2
+    occupied = grid.cells >= 65
+    # Long mapped walls give a stable orthogonal basis when a box is only an L.
+    # Estimate this orientation from sensors; never use world/scene coordinates.
+    lines = cv2.HoughLinesP(occupied.astype(np.uint8)*255,1,math.pi/180,
+                           threshold=max(10,int(1/grid.resolution)),
+                           minLineLength=1.5/grid.resolution,maxLineGap=.2/grid.resolution)
+    room_angle = None
+    if lines is not None:
+        delta = lines[:,0,2:]-lines[:,0,:2]
+        weights = np.linalg.norm(delta,axis=1)**2
+        angles = np.arctan2(delta[:,1],delta[:,0])
+        direction = np.sum(weights*np.exp(4j*angles))
+        if abs(direction)/np.sum(weights) > .8:
+            room_angle = float(np.angle(direction)/4)+grid.origin[2]
+    samples = []
+    # Sample long walls in overlapping camera-sized sections. Both normals are
+    # considered; only the side with a reachable free observation pose survives.
+    if lines is not None:
+        for x1,y1,x2,y2 in lines[:,0]:
+            a,b = grid.world(y1,x1),grid.world(y2,x2)
+            delta = b-a
+            length = np.linalg.norm(delta)
+            normal = np.array([-delta[1],delta[0]])/length
+            for fraction in (np.arange(max(1,math.ceil(length/.8)))+.5)/max(1,math.ceil(length/.8)):
+                point = a+fraction*delta
+                samples.extend([(point,normal),(point,-normal)])
+    labels,count = ndimage.label(ndimage.binary_dilation(occupied),structure=np.ones((3,3)))
+    for label in range(1,count+1):
+        rows,cols = np.where((labels == label) & occupied)
+        if len(rows) < (2 if include_thin else 5) or max(np.ptp(rows),np.ptp(cols))*grid.resolution > 3.5:
+            continue
+        points = np.float32([grid.world(r,c) for r,c in zip(rows,cols)])
+        center,size,angle = cv2.minAreaRect(points)
+        if room_angle is not None:
+            basis = np.array([[math.cos(room_angle),-math.sin(room_angle)],
+                              [math.sin(room_angle),math.cos(room_angle)]])
+            projected = points @ basis
+            lo,hi = projected.min(axis=0),projected.max(axis=0)
+            center = basis @ ((lo+hi)/2)
+            size = hi-lo
+            angle = math.degrees(room_angle)
+        if (not include_thin and max(size) < .3) or max(size) > 2.8:
+            continue
+        center = np.array(center)
+        angle = math.radians(angle)
+        u,v = np.array([math.cos(angle),math.sin(angle)]),np.array([-math.sin(angle),math.cos(angle)])
+        half = np.maximum(size,grid.resolution if include_thin else .3)/2
+        faces = [(center+normal*extent,normal)
+                 for normal,extent in [(u,half[0]),(-u,half[0]),(v,half[1]),(-v,half[1])]]
+        samples.extend(faces)
+        if box_faces is not None:
+            box_faces.append(faces)
+    return deduplicate_surfaces(np.asarray([(*p,*n) for p,n in samples],dtype=float).reshape(-1,4))
+
+
+def deduplicate_surfaces(samples):
+    """Suppress overlapping Hough lines by physical distance and normal, not bins."""
+    if not len(samples):
+        return samples
+    order = np.lexsort((samples[:,1],samples[:,0],np.arctan2(samples[:,3],samples[:,2])))
+    selected = []
+    for i in order:
+        if selected:
+            previous = samples[selected]
+            duplicate = (np.linalg.norm(previous[:,:2]-samples[i,:2],axis=1)<.60) & (previous[:,2:]@samples[i,2:]>.94)
+            if duplicate.any():
+                continue
+        selected.append(i)
+    return samples[selected]
+
+
+def visible_surfaces(grid,surfaces,pose,max_range=2.2):
+    """Camera coverage proxy; actual ArUco detection remains a separate measurement."""
+    delta = surfaces[:,:2]-np.asarray(pose[:2])
+    distance = np.linalg.norm(delta,axis=1)
+    front = np.sum(-delta*surfaces[:,2:],axis=1)/np.maximum(distance,.001)
+    # Oblique surfaces occupy fewer image pixels: don't credit distant grazing views.
+    # A close transit can crop a large marker vertically even when its supporting
+    # surface is in front of the camera. Do not retire that face as inspected.
+    valid = (distance > .7) & (distance < max_range*front) & (front > .45)
+    if pose[2] is not None:
+        angle = np.arctan2(delta[:,1],delta[:,0])-pose[2]
+        valid &= np.abs(np.arctan2(np.sin(angle),np.cos(angle))) < .5
+    for i in np.flatnonzero(valid):
+        # End just outside the sampled surface to avoid rasterized wall thickness.
+        valid[i] = grid.line_clear(pose[:2],surfaces[i,:2]+surfaces[i,2:]*.10,allow_unknown=True)
+    return valid
+
+
+def box_corner_candidates(grid,faces,reachability,blocked,max_range):
+    """Use one camera heading for two adjacent faces of an inferred box."""
+    safe,distances = reachability
+    for a,na in faces[:2]:
+        for b,nb in faces[2:]:
+            pair = np.array([(*a,*na),(*b,*nb)])
+            midpoint = (a+b)/2
+            corner = a+nb*np.dot(b-a,nb)
+            for offset in (.85,.65):
+                view = corner+(na+nb)*offset
+                r,c = grid.index(*view)
+                if not grid.inside(r,c) or not safe[r,c] or not np.isfinite(distances[r,c]) or distances[r,c]<.25:
+                    continue
+                if any(np.linalg.norm(view-p)<.65 for p in blocked):
+                    continue
+                bearing = math.atan2(midpoint[1]-view[1],midpoint[0]-view[0])
+                if visible_surfaces(grid,pair,(*view,bearing),max_range).all():
+                    yield (*view,bearing,'corner')
+                    break
+
+
+def observed_surface_mask(surfaces,observations):
+    """Match only surfaces present when camera evidence was collected."""
+    covered = np.zeros(len(surfaces),dtype=bool)
+    for old in observations:
+        covered |= (np.linalg.norm(surfaces[:,:2]-old[:2],axis=1)<.25) & (surfaces[:,2:]@old[2:]>.94)
+    return covered
+
+
+def camera_surface_evidence(grid,poses,max_range):
+    """Require consecutive processed views and a clear patch around the face."""
+    surfaces = surface_samples(grid)
+    # Hough segment centers slide as SLAM fills a wall. Record its actually
+    # visible occupied interval, not just one unstable representative center.
+    if len(surfaces):
+        dense = []
+        for offset in (-.4,-.2,0.,.2,.4):
+            shifted = surfaces.copy()
+            shifted[:,:2] += np.column_stack((-surfaces[:,3],surfaces[:,2]))*offset
+            dense.append(shifted)
+        surfaces = np.concatenate(dense)
+        occupied_distance = ndimage.distance_transform_edt(grid.cells<65)*grid.resolution
+        known = []
+        for point in surfaces:
+            r,c = grid.index(*(point[:2]-point[2:]*.05))
+            known.append(grid.inside(r,c) and occupied_distance[r,c]<=.10)
+        surfaces = surfaces[known]
+    valid = np.ones(len(surfaces),dtype=bool)
+    for pose in poses:
+        valid &= visible_surface_patches(grid,surfaces,pose,max_range)
+    return surfaces[valid]
+
+
+def visible_surface_patches(grid,surfaces,pose,max_range):
+    valid = visible_surfaces(grid,surfaces,pose,max_range)
+    delta = np.asarray(pose[:2])-surfaces[:,:2]
+    valid &= np.sum(delta*surfaces[:,2:],axis=1)/np.maximum(np.linalg.norm(delta,axis=1),.001)>.65
+    for i in np.flatnonzero(valid):
+        point,normal = surfaces[i,:2],surfaces[i,2:]
+        tangent = np.array([-normal[1],normal[0]])
+        valid[i] = all(grid.line_clear(pose[:2],point+normal*.10+tangent*offset,
+                                      allow_unknown=False) for offset in (-.12,0.,.12))
+    return valid
+
+
+def inspection_candidates(grid,robot,clearance,inspected=(),blocked=(),reachability=None,
+                          standoff=1.5,max_range=2.2,paired_box_views=False,box_groups=None,transit_views=(),include_thin=False,
+                          observed_surfaces=None):
+    safe,distances = grid.reachable(robot,clearance) if reachability is None else reachability
+    box_faces = [] if paired_box_views or box_groups is not None else None
+    surfaces = surface_samples(grid,box_faces,include_thin)
+    compact = np.zeros(len(surfaces),dtype=bool)
+    if box_groups is not None:
+        box_groups.extend(compact_box_groups(surfaces,box_faces,allow_partial=paired_box_views))
+        for group in box_groups:
+            compact |= group
+    covered = np.zeros(len(surfaces),dtype=bool)
+    if observed_surfaces is not None:
+        covered = observed_surface_mask(surfaces,observed_surfaces)
+    else:
+        for pose in inspected:
+            covered |= visible_surfaces(grid,surfaces,pose,max_range)
+        for pose in transit_views:
+            covered |= visible_surfaces(grid,surfaces,pose,.8*max_range)
+    candidates = []
+    visibility = visible_surfaces if observed_surfaces is None else visible_surface_patches
+    available = np.zeros(len(surfaces),dtype=bool)
+    for i,(x,y,nx,ny) in enumerate(surfaces):
+        surface,normal = np.array([x,y]),np.array([nx,ny])
+        stands = (1.2,.9,standoff) if compact[i] else (standoff,1.2,.9)
+        offsets = (0.,-.4,.4) if observed_surfaces is not None else (0.,)
+        for stand,offset in ((s,o) for s in stands for o in offsets):
+            view = surface+normal*stand+np.array([-ny,nx])*offset
+            r,c = grid.index(*view)
+            if not grid.inside(r,c) or not safe[r,c] or not np.isfinite(distances[r,c]):
+                continue
+            if not grid.line_clear(view,surface+normal*.10,allow_unknown=True):
+                continue
+            heading = math.atan2(y-view[1],x-view[0])
+            if not visibility(grid,surfaces[i:i+1],(*view,heading),max_range)[0]:
+                continue
+            available[i] = True
+            if covered[i] or distances[r,c] < .25 or any(np.linalg.norm(view-p) < .65 for p in blocked):
+                continue
+            candidates.append((*view,heading,'inspect'))
+            break
+        # A new camera direction at the current safe position costs only a turn.
+        bearing = math.atan2(y-robot[1],x-robot[0])
+        look = (*robot[:2],bearing,'look')
+        if not covered[i] and not any(np.linalg.norm(np.asarray(robot[:2])-p)<.4 for p in blocked):
+            if visibility(grid,surfaces[i:i+1],look[:3],max_range)[0]:
+                available[i] = True
+                candidates.append(look)
+    if paired_box_views:
+        for faces in box_faces:
+            for goal in box_corner_candidates(grid,faces,(safe,distances),blocked,max_range):
+                visible = visibility(grid,surfaces,goal[:3],max_range)
+                available |= visible
+                if np.any(visible & ~covered):
+                    candidates.append(goal)
+    return candidates,surfaces,covered,available
+
+
+def frontier_candidates(grid,robot,reachability,blocked):
+    safe,distances = reachability
+    free = (grid.cells >= 0) & (grid.cells <= 25)
+    frontier = free & ndimage.binary_dilation(grid.cells < 0)
+    rows,cols = np.where(frontier)
+    if not len(rows):
+        return []
+    # Spatial bins keep long frontier boundaries from collapsing to one centroid.
+    stride = max(1,round(1.5/grid.resolution))
+    bins = np.column_stack((rows//stride,cols//stride))
+    _,groups = np.unique(bins,axis=0,return_inverse=True)
+    rr,cc = np.where(safe & np.isfinite(distances))
+    thin = max(1,round(.3/grid.resolution))
+    keep = (rr % thin == 0) & (cc % thin == 0)
+    rr,cc = rr[keep],cc[keep]
+    if not len(rr):
+        return []
+    points = np.array([grid.world(r,c) for r,c in zip(rr,cc)])
+    valid = distances[rr,cc] >= .4
+    for point in blocked:
+        valid &= np.linalg.norm(points-point,axis=1) > .65
+    goals = []
+    for label in range(int(groups.max())+1):
+        group = groups == label
+        if group.sum()*grid.resolution < .20:
+            continue
+        center = grid.world(rows[group].mean(),cols[group].mean())
+        ranges = np.linalg.norm(points-center,axis=1)
+        scores = distances[rr,cc]*.2+ranges
+        scores[~valid | (ranges > 1.3)] = np.inf
+        k = int(np.argmin(scores))
+        if np.isfinite(scores[k]):
+            delta = center-points[k]
+            goals.append((*points[k],math.atan2(delta[1],delta[0]),'frontier'))
+    return goals
+
+
+def mapping_gain(grid,position,occluders):
+    """Expected unknown area from 360-degree range rays; never uses scene truth."""
+    row,col = grid.index(*position)
+    angles = np.linspace(0,2*math.pi,72,endpoint=False)-grid.origin[2]
+    ranges = np.arange(.15,5.01,.10)/grid.resolution
+    rr = np.floor(row+.5+np.sin(angles[:,None])*ranges).astype(int)
+    cc = np.floor(col+.5+np.cos(angles[:,None])*ranges).astype(int)
+    inside = (rr >= 0) & (cc >= 0) & (rr < grid.cells.shape[0]) & (cc < grid.cells.shape[1])
+    values = np.full(rr.shape,-1,dtype=int)
+    values[inside] = grid.cells[rr[inside],cc[inside]]
+    hit = np.zeros(rr.shape,dtype=bool)
+    hit[inside] = occluders[rr[inside],cc[inside]]
+    unseen = (values < 0) & (np.cumsum(hit,axis=1) == 0)
+    scale = max(1,round(.25/grid.resolution))
+    bins = np.column_stack((rr[unseen]//scale,cc[unseen]//scale))
+    return len(np.unique(bins,axis=0))*(scale*grid.resolution)**2
+
+
+def surface_weights(grid,surfaces,compact_weight):
+    """Balance isolated short objects against dense samples on long walls."""
+    weights = np.ones(len(surfaces))
+    if compact_weight==1. or not len(surfaces):
+        return weights
+    occupied = grid.cells >= 65
+    labels,_ = ndimage.label(ndimage.binary_dilation(occupied),structure=np.ones((3,3)))
+    objects = ndimage.find_objects(labels)
+    for i,surface in enumerate(surfaces):
+        r,c = grid.index(*surface[:2])
+        if not grid.inside(r,c) or labels[r,c]==0:
+            continue
+        bounds = objects[labels[r,c]-1]
+        extent = [(s.stop-s.start)*grid.resolution for s in bounds]
+        if .3<min(extent) and max(extent)<3.5:
+            weights[i] = compact_weight
+    return weights
+
+
+def exploration_utility(goal,robot,distance,gain,visual,visited,mapping_weight,gain_cap):
+    bearing = math.atan2(goal[1]-robot[1],goal[0]-robot[0]) if distance>.1 else goal[2]
+    initial = math.atan2(math.sin(bearing-robot[2]),math.cos(bearing-robot[2]))
+    final = math.atan2(math.sin(goal[2]-bearing),math.cos(goal[2]-bearing))
+    turning = abs(initial)+abs(final)
+    # One useful nearby face must not lose to overlapping samples on a distant wall.
+    reward = mapping_weight*min(gain,gain_cap)+2.0*math.sqrt(min(visual,4))
+    revisit = sum(math.exp(-np.linalg.norm(np.asarray(goal[:2])-p)**2/.5) for p in visited)
+    return reward/(1.+distance+.35*turning+(.25 if visual else 2.)*revisit)
+
+
+def confirmed_box_weights(surfaces,groups,available,records,discount):
+    """Reduce repeated work on identified objects, without excluding other IDs."""
+    weights = np.ones(len(surfaces))
+    points = [np.array([r['x'],r['y']]) for r in records if r['confirmed']]
+    for group in groups or []:
+        # One-sided wall fragments must not suppress nearby wall markers.
+        normals = surfaces[group & available,2:]
+        if len(normals)<2 or np.min(normals @ normals.T)>.9:
+            continue
+        if any(np.any(np.linalg.norm(surfaces[group,:2]-p,axis=1)<.45) for p in points):
+            weights[group] = np.clip(discount,.05,1.)
+    return weights
+
+
+def coverage_route(goals,visibility,robot,distances,mapping_values,surface_values=None):
+    """Select complementary camera views, then shorten an open inspection tour."""
+    remaining = np.any(visibility,axis=0)
+    selected = []
+    for _ in range(min(32,len(goals))):
+        marginal = ((visibility & remaining)*(1. if surface_values is None else surface_values)).sum(axis=1)
+        score = marginal/(1.+.05*np.asarray(distances))
+        k = int(np.argmax(score))
+        if marginal[k]==0:
+            break
+        selected.append(k)
+        remaining &= ~visibility[k]
+    # Include one useful map-expansion view when visual coverage alone misses it.
+    k = int(np.argmax(mapping_values))
+    if mapping_values[k]>.5 and not any(np.linalg.norm(np.asarray(goals[k][:2])-goals[i][:2])<2. for i in selected):
+        selected.append(k)
+    if not selected:
+        return [],0.,0.
+    poses = np.array([robot[:3],*[goals[i][:3] for i in selected]])
+    delta = poses[None,:,:2]-poses[:,None,:2]
+    distance = np.linalg.norm(delta,axis=2)
+    bearing = np.arctan2(delta[:,:,1],delta[:,:,0])
+    bearing = np.where(distance>.05,bearing,poses[None,:,2])
+    departure,arrival = bearing-poses[:,None,2],poses[None,:,2]-bearing
+    cost = distance+.35*(np.abs(np.arctan2(np.sin(departure),np.cos(departure)))+
+                         np.abs(np.arctan2(np.sin(arrival),np.cos(arrival))))
+    route,todo = [0],set(range(1,len(poses)))
+    while todo:
+        k = min(todo,key=lambda i:cost[route[-1],i])
+        route.append(k)
+        todo.remove(k)
+    initial_cost = float(cost[route[:-1],route[1:]].sum())
+    best_cost = initial_cost
+    for _ in range(2):
+        changed = False
+        for i in range(1,len(route)-1):
+            for j in range(i+1,len(route)):
+                candidate = route[:i]+route[i:j+1][::-1]+route[j+1:]
+                value = float(cost[candidate[:-1],candidate[1:]].sum())
+                if value<best_cost-1e-6:
+                    route,best_cost,changed = candidate,value,True
+        if not changed:
+            break
+    return [selected[i-1] for i in route[1:]],initial_cost,best_cost
+
+
+def compact_box_groups(surfaces,boxes,allow_partial=False):
+    """Match box faces to the samples retained after surface deduplication."""
+    for faces in boxes:
+        # A straight fragment of a wall has no measurable second dimension.
+        if not allow_partial and min(np.linalg.norm(faces[i][0]-faces[i+1][0]) for i in (0,2)) <= .30:
+            continue
+        selected = np.zeros(len(surfaces),dtype=bool)
+        for point,normal in faces:
+            selected |= (np.linalg.norm(surfaces[:,:2]-point,axis=1)<.60) & (surfaces[:,2:]@normal>.94)
+        if selected.any():
+            yield selected
+
+
+def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
+                      mapping_weight=.4,gain_cap=4.,local_radius=6.,standoff=1.5,max_range=2.2,
+                      compact_weight=1.,viewpoint_routing=False,route_commitment=0,pending_route=(),
+                      paired_box_views=False,box_view_interval=0,avoid_box_backtracking=False,transit_views=(),
+                      nearby_box_inspection=False,frontier_first=False,opportunistic_box_range=0.,frontier_min_gain=.5,
+                      object_completion_range=0.,confirmed_box_discount=1.,approach_views=(),observed_surfaces=None,
+                      complete_nearby_object=False,global_object_revisit=False):
+    visibility = visible_surfaces if observed_surfaces is None else visible_surface_patches
+    reachability = grid.reachable(robot[:2],clearance)
+    r,c = grid.index(*robot[:2])
+    diagnostic = dict(reachable_cells=int(np.isfinite(reachability[1]).sum()),
+        start_meets_clearance=bool(reachability[0][r,c]) if grid.inside(r,c) else False)
+    for record in sorted(records,key=lambda r:not r['confirmed']):
+        if not (record['confirmed'] and record['approached']):
+            goal = choose_goal(grid,robot[:2],clearance,blocked=blocked,
+                               target=[record['x'],record['y']],reachability=reachability,seen_from=record.get('seen_from'),
+                               view_blocked=approach_views)
+            if goal is not None:
+                return goal,diagnostic
+    frontiers = frontier_candidates(grid,robot[:2],reachability,blocked)
+    opportunistic = None
+    if opportunistic_box_range>0:
+        groups = []
+        opportunistic = inspection_candidates(grid,robot[:2],clearance,inspected,blocked,
+            reachability,standoff,max_range,paired_box_views,groups,transit_views,observed_surfaces=observed_surfaces)
+        goals,near_surfaces,near_covered,near_available = opportunistic
+        if object_completion_range>0:
+            # A wall fragment usually offers only its room-facing observation
+            # side. Require multiple reachable faces before prioritizing it as
+            # an object to circle around.
+            groups = [group for group in groups if np.count_nonzero(group & near_available)>=2]
+        compact = np.any(groups,axis=0) if groups else np.zeros(len(near_surfaces),dtype=bool)
+        near_weights = confirmed_box_weights(near_surfaces,groups,near_available,records,confirmed_box_discount)
+        search_range = opportunistic_box_range
+        if object_completion_range>opportunistic_box_range:
+            occluders = ndimage.binary_dilation(grid.cells>=65)
+            if not any(mapping_gain(grid,g[:2],occluders)>=frontier_min_gain for g in frontiers):
+                search_range = object_completion_range
+        options = []
+        for goal in goals:
+            r,c = grid.index(*goal[:2])
+            distance = float(reachability[1][r,c])
+            if distance>search_range:
+                continue
+            visible = visibility(grid,near_surfaces,goal[:3],max_range) & ~near_covered & compact
+            if visible.any():
+                utility = exploration_utility(goal,robot,distance,0.,float(near_weights[visible].sum()),visited,0.,0.)
+                options.append((utility,goal,distance))
+        if options:
+            best = max(options,key=lambda item:item[0])
+            diagnostic.update(exploration_phase='nearby_object',goal_distance_m=best[2],utility=best[0])
+            return best[1],diagnostic
+    if frontier_first:
+        occluders = ndimage.binary_dilation(grid.cells >= 65)
+        ranked_frontiers = []
+        for goal in frontiers:
+            gain = mapping_gain(grid,goal[:2],occluders)
+            if gain < frontier_min_gain:
+                continue
+            r,c = grid.index(*goal[:2])
+            distance = float(reachability[1][r,c])
+            utility = exploration_utility(goal,robot,distance,gain,0.,visited,1.,8.)
+            ranked_frontiers.append((utility,goal,gain,distance))
+        if ranked_frontiers:
+            best = max(ranked_frontiers,key=lambda item:item[0])
+            diagnostic.update(exploration_phase='frontier',frontier_candidates=len(frontiers),
+                              expected_unknown_area_m2=best[2],goal_distance_m=best[3],utility=best[0])
+            return best[1],diagnostic
+        diagnostic['exploration_phase'] = 'surface_supplement'
+    box_groups = [] if box_view_interval or nearby_box_inspection or confirmed_box_discount<1. else None
+    inspections,surfaces,covered,available = inspection_candidates(
+        grid,robot[:2],clearance,inspected,blocked,reachability,standoff,max_range,paired_box_views,box_groups,transit_views,
+        include_thin=frontier_first and opportunistic_box_range<=0,observed_surfaces=observed_surfaces)
+    diagnostic.update(frontier_candidates=len(frontiers),surface_candidates=len(inspections),
+        reachable_surface_samples=int(available.sum()),observed_surface_samples=int((covered & available).sum()),
+        known_free_area_m2=float(np.count_nonzero((grid.cells >= 0) & (grid.cells <= 25))*grid.resolution**2))
+    occluders = ndimage.binary_dilation(grid.cells >= 65)
+    novelty = confirmed_box_weights(surfaces,box_groups,available,records,confirmed_box_discount)
+    weights = surface_weights(grid,surfaces,compact_weight)*novelty
+    if viewpoint_routing and route_commitment:
+        # Recheck each saved view against the current SLAM map and observations.
+        # A saved in-place look becomes a normal travel goal if the robot moved.
+        diagnostic['route_tail'] = []
+        for i,planned in enumerate(pending_route):
+            r,c = grid.index(*planned[:2])
+            if not grid.inside(r,c) or not reachability[0][r,c] or not np.isfinite(reachability[1][r,c]):
+                continue
+            if any(np.linalg.norm(np.asarray(planned[:2])-p)<.65 for p in blocked):
+                continue
+            if diagnostic['start_meets_clearance'] and np.linalg.norm(np.asarray(planned[:2])-robot[:2])<.25:
+                goal = (*robot[:2],planned[2],'look')
+            else:
+                goal = (*planned[:3],'inspect' if planned[3]=='look' else planned[3])
+            gain = 0. if goal[3]=='look' else mapping_gain(grid,goal[:2],occluders)
+            visible = visibility(grid,surfaces,goal[:3],max_range) & ~covered & available
+            if not visible.any() and gain<.5:
+                continue
+            diagnostic.update(route_reused=True,route_tail=list(pending_route[i+1:]),
+                route_viewpoints=len(pending_route)-i,expected_unknown_area_m2=gain,
+                expected_new_surface_samples=int(visible.sum()),goal_distance_m=float(reachability[1][r,c]))
+            return goal,diagnostic
+    ranked = []
+    for goal in inspections+frontiers:
+        r,c = grid.index(*goal[:2])
+        gain = 0. if goal[3]=='look' else mapping_gain(grid,goal[:2],occluders)
+        visible = visibility(grid,surfaces,goal[:3],max_range) & ~covered & available
+        visual = float(weights[visible].sum())
+        if gain < .5 and visual == 0:
+            continue
+        distance = float(reachability[1][r,c])
+        utility = exploration_utility(goal,robot,distance,gain,visual,visited,mapping_weight,gain_cap)
+        ranked.append((utility,goal,gain,visual,distance,visible))
+    if ranked:
+        local = [item for item in ranked if item[4]<=local_radius]
+        best = max(local or ranked,key=lambda item:item[0])
+        if nearby_box_inspection and box_groups:
+            compact = np.any(box_groups,axis=0) & (novelty>=1.)
+            box_options = [item for item in local if np.any(item[5] & compact)]
+            use_global = False
+            if (global_object_revisit and not box_options and
+                    not any(item[1][3]=='frontier' and item[2]>=frontier_min_gain for item in ranked)):
+                # Once useful map frontiers are exhausted, nearby wall views
+                # must not starve an unseen object on the other side of the room.
+                box_options = [item for item in ranked if np.any(item[5] & compact)]
+                use_global = bool(box_options)
+            recent_box_views = 0
+            for pose in reversed(inspected[-2:]):
+                if not np.any(visibility(grid,surfaces,pose,max_range) & compact):
+                    break
+                recent_box_views += 1
+            # Two nearby box views, then give walls/frontiers a turn. This uses
+            # only mapped obstacle geometry, never target IDs or scene positions.
+            if recent_box_views<2 and box_options:
+                looks = [item for item in box_options if item[1][3]=='look']
+                best = max(looks or box_options,key=lambda item:item[0])
+                diagnostic['nearby_box_priority'] = 'look' if looks else 'face'
+                if use_global:
+                    diagnostic['global_object_revisit'] = True
+            elif recent_box_views>=2:
+                other = [item for item in local if not np.any(item[5] & compact)]
+                if other:
+                    best = max(other,key=lambda item:item[0])
+                    diagnostic['nearby_box_priority'] = 'wall_or_frontier_turn'
+            diagnostic['recent_box_views'] = recent_box_views
+        if complete_nearby_object and observed_surfaces is not None and box_groups:
+            # Finish reachable sides of the object just observed before a long
+            # detour. A nearby parallel wall fragment is not a multi-face object.
+            recent = visibility(grid,surfaces,robot,max_range)
+            if inspected:
+                recent |= visibility(grid,surfaces,inspected[-1],max_range)
+            unfinished = np.zeros(len(surfaces),dtype=bool)
+            for group in box_groups:
+                normals = surfaces[group & available,2:]
+                if len(normals)<2 or np.min(normals@normals.T)>.9:
+                    continue
+                if not np.any(group & covered & recent) or not np.any(group & ~covered & available):
+                    continue
+                if np.min(np.linalg.norm(surfaces[group,:2]-robot[:2],axis=1))>2.8:
+                    continue
+                unfinished |= group & (novelty>=1.)
+            completion = [item for item in ranked if item[4]<=4. and np.any(item[5] & unfinished)]
+            if completion:
+                best = max(completion,key=lambda item:item[0])
+                diagnostic['object_completion_priority'] = True
+        if box_view_interval and box_groups and inspected and not viewpoint_routing and best[1][3]!='frontier':
+            compact = np.any(box_groups,axis=0)
+            alternatives = [item for item in local if np.any(item[5] & compact)]
+            if alternatives and avoid_box_backtracking:
+                # Infer the last direction of travel from positions, not camera yaw.
+                for previous in reversed(visited):
+                    displacement = np.asarray(robot[:2])-previous
+                    length = np.linalg.norm(displacement)
+                    if length>=1.:
+                        alternatives = [item for item in alternatives
+                            if np.dot(np.asarray(item[1][:2])-robot[:2],displacement)>=-.75*length]
+                        break
+            same_box = np.zeros(len(surfaces),dtype=bool)
+            if np.linalg.norm(np.asarray(inspected[-1][:2])-robot[:2])<=.6:
+                latest = visibility(grid,surfaces,inspected[-1],max_range)
+                for group in box_groups:
+                    if np.any(latest & group):
+                        same_box |= group
+            nearby_faces = [item for item in alternatives if item[4]<=3.5 and np.any(item[5] & same_box)]
+            if nearby_faces and not np.any(best[5] & same_box):
+                best = max(nearby_faces,key=lambda item:item[0])
+                diagnostic['box_view_priority'] = 'nearby_face'
+            elif alternatives and len(inspected)>=box_view_interval and not np.any(best[5] & compact):
+                # Strip faces already covered before the recent views.
+                recently_covered = surfaces[covered & compact]
+                for pose in inspected[:-box_view_interval]:
+                    recently_covered = recently_covered[~visibility(grid,recently_covered,pose,max_range)]
+                    if not len(recently_covered):
+                        break
+                if not len(recently_covered):
+                    best = max(alternatives,key=lambda item:item[0])
+                    diagnostic['box_view_priority'] = 'observation_gap'
+        if viewpoint_routing:
+            route,initial,cost = coverage_route([item[1] for item in ranked],
+                np.array([item[5] for item in ranked]),robot,[item[4] for item in ranked],
+                [mapping_weight*min(item[2],gain_cap) for item in ranked],novelty)
+            if route:
+                best = ranked[route[0]]
+                if route_commitment:
+                    diagnostic['route_tail'] = [ranked[i][1] for i in route[1:route_commitment]]
+            diagnostic.update(route_viewpoints=len(route),route_initial_cost=initial,route_cost=cost)
+        count = (visibility(grid,surfaces,best[1][:3],max_range) & ~covered & available).sum()
+        diagnostic.update(expected_unknown_area_m2=best[2],expected_new_surface_samples=int(count),
+                          weighted_surface_reward=best[3],utility=best[0])
+        diagnostic.update(goal_distance_m=best[4],local_candidates=len(local))
+        return best[1],diagnostic
+    return None,diagnostic
+
+
+@dataclass
+class Track:
+    samples: deque = field(default_factory=lambda: deque(maxlen=20))
+    last_stamp: float = -1.0
+    confirmed: bool = False
+    approached: bool = False
+    observer: object = None
+    alternatives: deque = field(default_factory=lambda: deque(maxlen=10))
+
+
+class TargetRegistry:
+    def __init__(self, min_hits=5, gate=.45, max_spread=.2, window=5.0, association_radius=.35):
+        self.tracks = {}
+        self.min_hits, self.gate = min_hits, gate
+        self.max_spread, self.window = max_spread, window
+        self.association_radius = association_radius
+
+    def add(self, marker_id, point, stamp, robot):
+        point = np.asarray(point,dtype=float)[:2]
+        if not np.all(np.isfinite(point)):
+            return False
+        track = self.tracks.setdefault(int(marker_id),Track())
+        if stamp <= track.last_stamp:
+            return False
+        if track.samples and np.linalg.norm(point-np.median([p for _,p in track.samples],axis=0)) > self.gate:
+            if track.confirmed:
+                if track.alternatives and stamp <= track.alternatives[-1][0]:
+                    return False
+                while track.alternatives and stamp-track.alternatives[0][0] > self.window:
+                    track.alternatives.popleft()
+                track.alternatives.append((stamp,point))
+                positions = np.array([p for _,p in track.alternatives])
+                center = np.median(positions,axis=0)
+                if len(positions) < self.min_hits or np.quantile(np.linalg.norm(positions-center,axis=1),.8) > self.max_spread:
+                    return False
+                track.samples.clear()
+                track.samples.extend(track.alternatives)
+                track.alternatives.clear()
+            elif stamp-track.last_stamp < self.window:
+                return False
+            else:
+                track.samples.clear()
+        else:
+            track.alternatives.clear()
+        track.last_stamp = stamp
+        track.observer = np.asarray(robot,dtype=float)[:2].tolist()
+        if not track.confirmed:
+            while track.samples and stamp-track.samples[0][0] > self.window:
+                track.samples.popleft()
+        if not track.samples or track.samples[-1][0] != stamp:
+            track.samples.append((stamp,point))
+        samples = np.array([p for _,p in track.samples])
+        center = np.median(samples,axis=0)
+        spread = np.linalg.norm(samples-center,axis=1)
+        if len(samples) >= self.min_hits and np.quantile(spread,.8) <= self.max_spread:
+            track.confirmed = True
+        # Only credit approach when marker is actually observed, not through a wall.
+        if track.confirmed and np.linalg.norm(point-np.asarray(robot)[:2]) <= 1.9:
+            track.approached = True
+        return True
+
+    def records(self):
+        result = []
+        for marker_id,track in sorted(self.tracks.items()):
+            if not track.samples:
+                continue
+            center = np.median([p for _,p in track.samples],axis=0)
+            result.append(dict(id=marker_id,x=float(center[0]),y=float(center[1]),
+                               confirmed=track.confirmed,approached=track.approached,
+                               hits=len(track.samples),last_stamp=track.last_stamp,seen_from=track.observer))
+        # Distinct IDs at the same physical position must not count as two targets.
+        # Prefer the hypothesis with more supporting frames; never blacklist a specific ID.
+        unique = []
+        for record in sorted(result,key=lambda r:(-r['hits'],-int(r['confirmed']),r['id'])):
+            if any(math.hypot(record['x']-other['x'],record['y']-other['y']) < self.association_radius
+                   for other in unique):
+                continue
+            unique.append(record)
+        return sorted(unique,key=lambda r:r['id'])

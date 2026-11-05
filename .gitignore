@@ -1,0 +1,28 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+install/
+log/
+run/
+.pytest_cache/
+
+# Large historical artifacts and immutable distribution snapshots
+/archive/
+/releases/
+/docs/
+/VALIDATION.md
+
+# Local credentials and editor/OS state
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa
+id_ed25519
+.venv/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

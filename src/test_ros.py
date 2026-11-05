@@ -1,0 +1,159 @@
+"""Real ROS serialization, synchronization and TF integration (no simulator needed)."""
+import json
+import math
+import os
+import time
+
+import cv2
+import numpy as np
+import pytest
+
+rclpy = pytest.importorskip('rclpy')
+from cv_bridge import CvBridge
+from geometry_msgs.msg import TransformStamped
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import CameraInfo, Image, LaserScan
+from nav_msgs.msg import Odometry
+from std_msgs.msg import String
+from tf2_ros.static_transform_broadcaster import StaticTransformBroadcaster
+from tf2_ros import Buffer, TransformListener, TransformBroadcaster
+from rclpy.time import Time
+
+from osp_project.perception import Perception, has_white_margin
+from osp_project.mission import Mission
+from osp_project.origin import OriginAnchor
+
+
+@pytest.fixture(autouse=True)
+def isolated_ros_domain(monkeypatch):
+    # Never inherit the simulator's domain (85) when running tests beside it.
+    monkeypatch.setenv('ROS_DOMAIN_ID',os.environ.get('OSP_TEST_ROS_DOMAIN_ID','86'))
+
+
+@pytest.mark.parametrize('marker_id',[7,15,32,1023])
+def test_marker_margin_preserves_unknown_ids_and_rejects_scene_edges(marker_id):
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_ARUCO_ORIGINAL)
+    marker = (cv2.aruco.generateImageMarker(dictionary,marker_id,70)
+              if hasattr(cv2.aruco,'generateImageMarker') else cv2.aruco.drawMarker(dictionary,marker_id,70))
+    image = np.full((110,110),255,dtype=np.uint8)
+    image[20:90,20:90] = marker
+    polygon = np.float32([[20,20],[89,20],[89,89],[20,89]])
+    assert has_white_margin(image,polygon)
+    image[:20] = 80
+    assert not has_white_margin(image,polygon)
+    assert not has_white_margin(np.full((110,110),120,dtype=np.uint8),polygon)
+
+
+def test_real_mission_and_origin_nodes_initialize_without_ros_name_collisions():
+    rclpy.init()
+    node = Mission()
+    origin = OriginAnchor()
+    assert node.state == 'READY' and node.started is None
+    node.publish_status()
+    node.planner.shutdown(wait=False)
+    origin.destroy_node()
+    node.destroy_node()
+    rclpy.shutdown()
+
+
+def test_start_anchor_removes_existing_odometry_offset():
+    rclpy.init()
+    anchor = OriginAnchor()
+    source = Node('osp_test_origin_source')
+    executor = SingleThreadedExecutor()
+    executor.add_node(anchor)
+    executor.add_node(source)
+    publisher = source.create_publisher(Odometry,'/odom',qos_profile_sensor_data)
+    broadcaster = TransformBroadcaster(source)
+    buffer = Buffer()
+    listener = TransformListener(buffer,source)
+    deadline = time.monotonic()+8
+    result = None
+    while time.monotonic() < deadline:
+        tf = TransformStamped()
+        tf.header.frame_id,tf.child_frame_id = 'odom','base_link'
+        tf.header.stamp = source.get_clock().now().to_msg()
+        tf.transform.translation.x,tf.transform.translation.y = 2.,-3.
+        tf.transform.rotation.z,tf.transform.rotation.w = math.sin(.6),math.cos(.6)
+        broadcaster.sendTransform(tf)
+        odom = Odometry()
+        odom.header.stamp = tf.header.stamp
+        publisher.publish(odom)
+        for _ in range(5):
+            executor.spin_once(timeout_sec=.01)
+        if buffer.can_transform('mission_odom','base_link',Time()):
+            result = buffer.lookup_transform('mission_odom','base_link',Time())
+            break
+    executor.shutdown()
+    anchor.destroy_node()
+    source.destroy_node()
+    rclpy.shutdown()
+    assert result is not None
+    p,q = result.transform.translation,result.transform.rotation
+    assert [p.x,p.y,q.z,q.w] == pytest.approx([0.,0.,0.,1.],abs=1e-6)
+
+
+def test_actual_perception_with_ros_images_scan_and_tf():
+    rclpy.init()
+    detector = Perception()
+    source = Node('osp_test_sensor_source')
+    executor = SingleThreadedExecutor()
+    executor.add_node(detector)
+    executor.add_node(source)
+    image_pub = source.create_publisher(Image,'/oakd/rgb/preview/image_raw',qos_profile_sensor_data)
+    info_pub = source.create_publisher(CameraInfo,'/oakd/rgb/preview/camera_info',qos_profile_sensor_data)
+    scan_pub = source.create_publisher(LaserScan,'/scan',qos_profile_sensor_data)
+    received = []
+    subscription = source.create_subscription(String,'/osp/observations',received.append,10)
+    broadcaster = StaticTransformBroadcaster(source)
+    transforms = []
+    for parent,child,q in [('map','base_link',[0.,0.,0.,1.]),
+                           ('base_link','test_laser',[0.,0.,0.,1.]),
+                           ('base_link','test_camera',[-.5,.5,-.5,.5])]:
+        tf = TransformStamped()
+        tf.header.frame_id,tf.child_frame_id = parent,child
+        tf.header.stamp = source.get_clock().now().to_msg()
+        tf.transform.rotation.x,tf.transform.rotation.y,tf.transform.rotation.z,tf.transform.rotation.w = q
+        transforms.append(tf)
+    broadcaster.sendTransform(transforms)
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_ARUCO_ORIGINAL)
+    marker = (cv2.aruco.generateImageMarker(dictionary,7,100)
+              if hasattr(cv2.aruco,'generateImageMarker') else cv2.aruco.drawMarker(dictionary,7,100))
+    pixels = np.full((240,320,3),255,np.uint8)
+    pixels[70:170,110:210] = marker[:,:,None]
+    image = CvBridge().cv2_to_imgmsg(pixels,'bgr8')
+    image.header.frame_id = 'test_camera'
+    info = CameraInfo()
+    info.header.frame_id = 'test_camera'
+    info.width,info.height = 320,240
+    info.k = [200.,0.,159.5,0.,200.,119.5,0.,0.,1.]
+    info.d = [0.,0.,0.,0.,0.]
+    info.distortion_model = 'plumb_bob'
+    scan = LaserScan()
+    scan.header.frame_id = 'test_laser'
+    scan.angle_min,scan.angle_max,scan.angle_increment = -.5,.5,1./180
+    scan.range_min,scan.range_max = .1,12.
+    scan.ranges = [2./math.cos(-.5+i/180) for i in range(181)]
+    deadline = time.monotonic()+10
+    observations = []
+    while time.monotonic() < deadline:
+        stamp = source.get_clock().now().to_msg()
+        image.header.stamp = info.header.stamp = scan.header.stamp = stamp
+        info_pub.publish(info)
+        image_pub.publish(image)
+        scan_pub.publish(scan)
+        for _ in range(10):
+            executor.spin_once(timeout_sec=.01)
+        observations = [d for msg in received for d in json.loads(msg.data)['detections']]
+        if observations:
+            break
+    source.destroy_subscription(subscription)
+    executor.shutdown()
+    source.destroy_node()
+    detector.destroy_node()
+    rclpy.shutdown()
+    assert observations, 'No synchronized metric detection through the real ROS pipeline'
+    assert observations[-1]['id'] == 7
+    assert observations[-1]['point'][:2] == pytest.approx([2.,0.],abs=.04)

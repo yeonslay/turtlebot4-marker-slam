@@ -1,0 +1,203 @@
+"""Synchronized ArUco detection and size-independent metric localization."""
+import json
+import time
+
+import cv2
+import message_filters
+import numpy as np
+import rclpy
+from cv_bridge import CvBridge
+from rclpy.duration import Duration
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from sensor_msgs.msg import CameraInfo, Image, LaserScan
+from std_msgs.msg import String
+from tf2_ros import Buffer, TransformListener
+
+from osp_project.core import depth_point, lidar_intersection, rotation, transform
+
+
+def tf_parts(tf):
+    t, q = tf.transform.translation, tf.transform.rotation
+    return [t.x,t.y,t.z], [q.x,q.y,q.z,q.w]
+
+
+def has_white_margin(image,polygon,min_edge=14):
+    """Require a visible light paper margin around all four black marker edges."""
+    polygon = np.asarray(polygon,dtype=np.float32).reshape(4,2)
+    if np.min(np.linalg.norm(polygon-np.roll(polygon,1,axis=0),axis=1)) < min_edge:
+        return False
+    # ORIGINAL has seven cells including its black border. Sample half a cell
+    # outside it; this rejects rectangular scene edges without banning any ID.
+    mapping = cv2.getPerspectiveTransform(polygon,np.float32([[8,8],[64,8],[64,64],[8,64]]))
+    gray = cv2.cvtColor(image,cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    patch = cv2.warpPerspective(gray,mapping,(72,72),borderValue=0)
+    low,high = np.quantile(patch[8:64,8:64],[.1,.9])
+    if high-low < 40:
+        return False
+    threshold = (low+high)/2
+    strips = [patch[3:6,8:64],patch[66:69,8:64],patch[8:64,3:6],patch[8:64,66:69]]
+    return all(np.mean(strip > threshold) >= .8 for strip in strips)
+
+
+class Perception(Node):
+    def __init__(self):
+        super().__init__('perception')
+        defaults = dict(rgb_topic='/oakd/rgb/preview/image_raw',
+                        camera_info_topic='/oakd/rgb/preview/camera_info',
+                        depth_topic='/oakd/stereo/image_raw', scan_topic='/scan',
+                        localization_mode='lidar', rgb_rectified=False,
+                        depth_alignment_verified=False,
+                        base_frame='base_link', map_frame='map',
+                        sync_slop=.08, max_sensor_age=.5, max_processing_hz=8.0,
+                        min_depth=.25, max_depth=5.0)
+        for key,value in defaults.items():
+            self.declare_parameter(key,value)
+        self.cfg = {key:self.get_parameter(key).value for key in defaults}
+        if self.cfg['localization_mode'] not in ('depth','lidar'):
+            raise ValueError('localization_mode must be depth or lidar')
+        if self.cfg['localization_mode'] == 'depth' and not self.cfg['depth_alignment_verified']:
+            raise ValueError('Verify RGB-aligned depth and set depth_alignment_verified=true first')
+        self.bridge = CvBridge()
+        self.buffer = Buffer(cache_time=Duration(seconds=30))
+        self.listener = TransformListener(self.buffer,self)
+        self.info = None
+        self.last_processed = 0.0
+        self.publisher = self.create_publisher(String,'/osp/observations',10)
+        self.create_subscription(CameraInfo,self.cfg['camera_info_topic'],self.on_info,qos_profile_sensor_data)
+        self.rgb = message_filters.Subscriber(self,Image,self.cfg['rgb_topic'],qos_profile=qos_profile_sensor_data)
+        if self.cfg['localization_mode'] == 'depth':
+            self.ranger = message_filters.Subscriber(self,Image,self.cfg['depth_topic'],qos_profile=qos_profile_sensor_data)
+        else:
+            self.ranger = message_filters.Subscriber(self,LaserScan,self.cfg['scan_topic'],qos_profile=qos_profile_sensor_data)
+        self.sync = message_filters.ApproximateTimeSynchronizer(
+            [self.rgb,self.ranger],queue_size=15,slop=self.cfg['sync_slop'])
+        self.sync.registerCallback(self.on_pair)
+        self.dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_ARUCO_ORIGINAL)
+        self.detector = (cv2.aruco.ArucoDetector(self.dictionary,cv2.aruco.DetectorParameters())
+                         if hasattr(cv2.aruco,'ArucoDetector') else None)
+        self.get_logger().info('ArUco ORIGINAL ready; no learned model. Waiting for synchronized sensors.')
+
+    def on_info(self,msg):
+        self.info = msg
+
+    def lookup(self,target,source,stamp):
+        when = Time.from_msg(stamp)
+        if not source or not self.buffer.can_transform(target,source,when):
+            return None
+        return tf_parts(self.buffer.lookup_transform(target,source,when))
+
+    def on_pair(self,rgb,ranger):
+        now = time.monotonic()
+        if now-self.last_processed < 1/self.cfg['max_processing_hz']:
+            return
+        self.last_processed = now
+        stamp = Time.from_msg(rgb.header.stamp)
+        age = (self.get_clock().now()-stamp).nanoseconds/1e9
+        if not 0 <= age <= self.cfg['max_sensor_age'] or self.info is None:
+            return
+        if (self.info.width,self.info.height) != (rgb.width,rgb.height):
+            return
+        if self.info.header.frame_id != rgb.header.frame_id:
+            return
+        k = np.array(self.info.k).reshape(3,3)
+        if k[0,0] <= 0 or k[1,1] <= 0:
+            return
+        if self.cfg['rgb_rectified']:
+            k = np.array(self.info.p).reshape(3,4)[:,:3]
+            if k[0,0] <= 0 or k[1,1] <= 0:
+                return
+        image = self.bridge.imgmsg_to_cv2(rgb,'bgr8')
+        if self.detector is not None:
+            corners,ids,_ = self.detector.detectMarkers(image)
+        else:
+            corners,ids,_ = cv2.aruco.detectMarkers(image,self.dictionary)
+        rgb_candidates = [] if ids is None else [(int(i),p) for i,p in zip(ids.flatten(),corners)
+                                                 if has_white_margin(image,p,min_edge=8)]
+        if ids is not None:
+            accepted = [i for i,polygon in enumerate(corners) if has_white_margin(image,polygon)]
+            corners = [corners[i] for i in accepted]
+            ids = ids[accepted]
+        sensor_to_base = self.lookup(self.cfg['base_frame'],rgb.header.frame_id,rgb.header.stamp)
+        base_to_map = self.lookup(self.cfg['map_frame'],self.cfg['base_frame'],rgb.header.stamp)
+        if sensor_to_base is None or base_to_map is None:
+            return
+        bearings = []
+        for marker_id,polygon in rgb_candidates:
+            center = np.mean(polygon.reshape(4,2),axis=0).astype(float).reshape(1,1,2)
+            if self.cfg['rgb_rectified']:
+                ray = np.linalg.solve(k,[*center.flatten(),1.0])
+            elif self.info.distortion_model in ('plumb_bob','rational_polynomial'):
+                xy = cv2.undistortPoints(center,k,np.array(self.info.d)).flatten()
+                ray = np.array([xy[0],xy[1],1.0])
+            elif self.info.distortion_model == 'equidistant':
+                xy = cv2.fisheye.undistortPoints(center,k,np.array(self.info.d)).flatten()
+                ray = np.array([xy[0],xy[1],1.0])
+            else:
+                continue
+            ray = rotation(base_to_map[1]) @ rotation(sensor_to_base[1]) @ ray
+            bearings.append(dict(id=marker_id,yaw=float(np.arctan2(ray[1],ray[0]))))
+        depths, points = None,None
+        if self.cfg['localization_mode'] == 'depth':
+            if (ranger.width,ranger.height) != (rgb.width,rgb.height):
+                return
+            if ranger.header.frame_id != rgb.header.frame_id or ranger.encoding not in ('16UC1','32FC1'):
+                return
+            # This path deliberately accepts only rectified RGB + aligned depth.
+            if not self.cfg['rgb_rectified']:
+                return
+            depths = self.bridge.imgmsg_to_cv2(ranger,'passthrough')
+        else:
+            laser_to_base = self.lookup(self.cfg['base_frame'],ranger.header.frame_id,ranger.header.stamp)
+            if laser_to_base is None:
+                return
+            ranges = np.asarray(ranger.ranges)
+            angles = ranger.angle_min + np.arange(len(ranges))*ranger.angle_increment
+            good = np.isfinite(ranges) & (ranges >= ranger.range_min) & (ranges <= ranger.range_max)
+            if np.count_nonzero(good) < 4:
+                return
+            # Preserve invalid beam positions as NaN, preventing fits across scan gaps.
+            points = np.column_stack((ranges*np.cos(angles),ranges*np.sin(angles),np.zeros(len(ranges))))
+            points[~good] = np.nan
+            points = transform(points,*laser_to_base)
+        detections = []
+        if ids is not None:
+            for marker_id,polygon in zip(ids.flatten(),corners):
+                polygon = polygon.reshape(4,2).astype(float)
+                if depths is not None:
+                    scale = .001 if ranger.encoding == '16UC1' else 1.0
+                    p = depth_point(depths,polygon,k,scale,self.cfg['min_depth'],self.cfg['max_depth'])
+                    point = None if p is None else transform(p,*sensor_to_base)
+                else:
+                    center = np.mean(polygon,axis=0).reshape(1,1,2)
+                    if self.cfg['rgb_rectified']:
+                        ray = np.linalg.solve(k,[*center.flatten(),1.0])
+                    elif self.info.distortion_model in ('plumb_bob','rational_polynomial'):
+                        xy = cv2.undistortPoints(center,k,np.array(self.info.d)).flatten()
+                        ray = np.array([xy[0],xy[1],1.0])
+                    elif self.info.distortion_model == 'equidistant':
+                        xy = cv2.fisheye.undistortPoints(center,k,np.array(self.info.d)).flatten()
+                        ray = np.array([xy[0],xy[1],1.0])
+                    else:
+                        continue
+                    ray = rotation(sensor_to_base[1]) @ ray
+                    point = lidar_intersection(sensor_to_base[0],ray,points)
+                if point is None or not np.all(np.isfinite(point)):
+                    continue
+                mapped = transform(point,*base_to_map)
+                detections.append(dict(id=int(marker_id),point=mapped.tolist()))
+        payload = dict(stamp=stamp.nanoseconds/1e9,frame=self.cfg['map_frame'],
+                       robot=base_to_map[0],ids=[] if ids is None else ids.flatten().tolist(),
+                       detections=detections,bearings=bearings,mode=self.cfg['localization_mode'])
+        heading = rotation(base_to_map[1])[:,0]
+        payload['robot_yaw'] = float(np.arctan2(heading[1],heading[0]))
+        self.publisher.publish(String(data=json.dumps(payload,allow_nan=False)))
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = Perception()
+    rclpy.spin(node)
+    node.destroy_node()
+    rclpy.shutdown()

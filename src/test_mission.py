@@ -1,0 +1,618 @@
+"""State-machine tests without ROS. Executes the actual Mission class with fake I/O.
+
+These tests exercise cancellation races and deadlines, not ROS middleware wiring.
+"""
+import ast
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from core import TargetRegistry,Grid,camera_surface_evidence,observed_surface_mask
+
+
+@pytest.fixture
+def mission():
+    source = ast.parse(Path(__file__).with_name('mission.py').read_text())
+    definition = next(n for n in source.body if isinstance(n,ast.ClassDef) and n.name == 'Mission')
+    clock = SimpleNamespace(now=100.0)
+    namespace = dict(Node=object,np=np,json=json,math=math,time=SimpleNamespace(monotonic=lambda:clock.now),
+        camera_surface_evidence=camera_surface_evidence,observed_surface_mask=observed_surface_mask,
+        Spin=SimpleNamespace(Goal=lambda:SimpleNamespace(target_yaw=0.,time_allowance=SimpleNamespace(sec=0))))
+    exec(compile(ast.Module(body=[definition],type_ignores=[]),'mission.py','exec'),namespace)
+    node = namespace['Mission'].__new__(namespace['Mission'])
+    node.cfg = dict(duration=600.,target_count=3,finish_on_all_approached=True,sensor_timeout=2.,goal_timeout=50.,
+                    observation_dwell=2.,start_origin_tolerance=.3,start_heading_tolerance=.25,map_frame='map',
+                    separate_final_yaw=False,near_goal_recovery=False,stationary_goal_timeout=0.)
+    node.state,node.reason = 'NAVIGATE','running'
+    node.started = 1.
+    node.pending,node.goal_handle,node.cancel_requested = False,None,False
+    node.action_started,node.action_kind = 90.,'navigate'
+    node.action_timeout = 50.
+    node.last_odom,node.speed,node.angular_speed = 100.,0.,0.
+    node.stopped_since = None
+    node.registry = TargetRegistry(min_hits=3)
+    node.stable_since = None
+    node.get_clock = lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=100_000_000_000))
+    node.candidate_cooldown = {}
+    node.rgb_candidate_cooldown = {}
+    node.blocked,node.visited = [],[]
+    node.approach_views = []
+    node.inspected = []
+    node.transit_views = []
+    node.surface_observations = np.empty((0,4))
+    node.coverage_frames = []
+    node.last_coverage_stamp = -math.inf
+    node.near_goal_since = None
+    node.near_goal_recoveries = 0
+    node.stationary_goal_cancellations = 0
+    node.goal = (1.,2.,0.,'frontier')
+    node.last_select = 0.
+    node.cancel_next = 'OBSERVE'
+    node.events = []
+    node.zero_velocity = lambda:node.events.append('zero')
+    node.publish_status = lambda:node.events.append('status')
+    node.health = lambda:None
+    node.check_map_correction = lambda:None
+    node.robot_pose = lambda:np.array([0.,0.,0.])
+    node.begin_spin = lambda:node.events.append('spin')
+    return node,clock
+
+
+def test_deadline_cancels_active_action(mission):
+    node,clock = mission
+    node.goal_handle = SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    clock.now = 601.
+    node.tick()
+    assert node.state == 'FINISHING' and node.reason == 'time_limit'
+    assert 'cancel' in node.events and 'zero' in node.events
+
+
+def test_surface_coverage_requires_three_distinct_processed_camera_frames(mission):
+    node,_=mission
+    node.cfg.update(grounded_surface_coverage=True,camera_observation_range=2.4)
+    cells=np.zeros((120,120),dtype=int);cells[54:66,44:56]=100
+    node.grid=Grid(cells,.05,(0.,0.,0.))
+    payload=dict(stamp=99.5,robot=[2.5,1.5,0.],robot_yaw=math.pi/2)
+    node.record_camera_coverage(payload,.1,[])
+    node.record_camera_coverage(payload,.1,[])
+    assert len(node.coverage_frames)==1 and not len(node.surface_observations)
+    for stamp in (99.7,99.9):
+        payload['stamp']=stamp;node.record_camera_coverage(payload,.1,[])
+    assert len(node.surface_observations)>0
+    payload['stamp']=100.1;node.record_camera_coverage(payload,.5,[])
+    assert not node.coverage_frames
+
+
+def test_grounded_transit_rejects_turning_and_uses_real_frames(mission):
+    node,_=mission
+    node.cfg.update(grounded_surface_coverage=True,record_transit_views=True,camera_observation_range=2.4)
+    cells=np.zeros((120,120),dtype=int);cells[54:66,44:56]=100
+    node.grid=Grid(cells,.05,(0.,0.,0.));node.speed=.2
+    payload=dict(stamp=99.5,robot=[2.5,1.5,0.],robot_yaw=math.pi/2)
+    for stamp in (99.5,99.7,99.9):
+        payload['stamp']=stamp;node.record_camera_coverage(payload,.1,[])
+    assert len(node.surface_observations)>0
+    node.angular_speed=.2;payload['stamp']=100.1
+    node.record_camera_coverage(payload,.1,[])
+    assert not node.coverage_frames
+
+
+def test_completed_spin_does_not_invent_full_circle_coverage(mission):
+    node,_=mission
+    node.cfg['grounded_surface_coverage']=True
+    node.action_kind='spin'
+    node.action_done(True)
+    assert node.state=='OBSERVE' and not node.inspected and not len(node.surface_observations)
+
+
+def test_transit_view_uses_processed_frame_without_fusing_moving_marker(mission):
+    node,_ = mission
+    node.cfg['record_transit_views'] = True
+    node.speed = .2
+    payload = dict(stamp=100.,frame='map',robot=[1.,2.,0.],robot_yaw=.3,
+                   ids=[],detections=[dict(id=7,point=[1.5,2.,0.])])
+    node.on_observations(SimpleNamespace(data=json.dumps(payload)))
+    assert node.transit_views==[(1.,2.,.3)]
+    assert not node.registry.records()
+    node.on_observations(SimpleNamespace(data=json.dumps(payload)))
+    assert len(node.transit_views)==1
+    payload['robot'][0] = 1.5
+    node.on_observations(SimpleNamespace(data=json.dumps(payload)))
+    assert len(node.transit_views)==2
+
+
+@pytest.mark.parametrize('condition',['turning','stale_image','stale_odom','new_id','disabled'])
+def test_transit_coverage_rejects_unreliable_views(mission,condition):
+    node,_ = mission
+    node.cfg['record_transit_views'] = condition!='disabled'
+    node.speed = .2
+    node.cancel_action = lambda:None
+    payload = dict(stamp=100.,frame='map',robot=[1.,2.,0.],robot_yaw=.3,ids=[],detections=[])
+    if condition=='turning':
+        node.angular_speed = .2
+    elif condition=='stale_image':
+        payload['stamp'] = 99.5
+    elif condition=='stale_odom':
+        node.last_odom = 99.
+    elif condition=='new_id':
+        payload['ids'] = [7]
+    node.on_observations(SimpleNamespace(data=json.dumps(payload)))
+    assert not node.transit_views
+
+
+def test_late_goal_acceptance_after_finish_is_canceled(mission):
+    node,_ = mission
+    node.pending = True
+    node.finish('time_limit')
+    handle = SimpleNamespace(accepted=True,
+        get_result_async=lambda:SimpleNamespace(add_done_callback=lambda callback:None),
+        cancel_goal_async=lambda:node.events.append('cancel_late'))
+    node.accepted(SimpleNamespace(result=lambda:handle))
+    assert node.state == 'FINISHING'
+    assert node.goal_handle is handle and 'cancel_late' in node.events
+
+
+def test_never_claim_stopped_with_outstanding_goal(mission):
+    node,clock = mission
+    node.state = 'FINISHING'
+    node.pending = True
+    for now in [100.,101.,102.]:
+        clock.now,node.last_odom = now,now
+        node.tick()
+    assert node.state == 'FINISHING' and node.stopped_since is None
+
+
+def test_never_claim_stopped_with_stale_odometry(mission):
+    node,clock = mission
+    node.state = 'FINISHING'
+    clock.now = 110.
+    node.tick()
+    assert node.state == 'FINISHING'
+
+
+def test_finishes_only_after_stationary_dwell(mission):
+    node,clock = mission
+    node.state = 'FINISHING'
+    node.tick()
+    assert node.state == 'FINISHING'
+    clock.now,node.last_odom = 101.1,101.1
+    node.tick()
+    assert node.state == 'FINISHED'
+
+
+def test_sensor_loss_stops_mission(mission):
+    node,_ = mission
+    node.health = lambda:'scan_missing_or_stale'
+    node.tick()
+    assert node.state == 'FINISHING'
+    assert node.reason == 'scan_missing_or_stale'
+
+
+def test_start_rejects_missing_sensors_and_off_origin(mission):
+    node,_ = mission
+    node.state = 'READY'
+    node.health = lambda:'camera_localization_missing_or_stale'
+    response = node.start(None,SimpleNamespace(success=False,message=''))
+    assert not response.success
+    node.health = lambda:None
+    node.robot_pose = lambda:np.array([2.,0.,0.])
+    response = node.start(None,SimpleNamespace(success=False,message=''))
+    assert not response.success and 'origin' in response.message
+
+
+def test_failed_navigation_blacklists_goal(mission):
+    node,_ = mission
+    node.action_done(False)
+    assert node.state == 'EXPLORE'
+    assert node.blocked[0][0] == (1.,2.)
+
+
+def test_observation_waits_for_cancellation_result(mission):
+    node,_ = mission
+    node.state = 'CANCELING'
+    node.action_done(False)
+    assert node.state == 'OBSERVE' and node.observe_until == 102.
+
+
+def test_inspection_arrival_observes_instead_of_spinning(mission):
+    node,clock = mission
+    node.goal = (1.,2.,0.,'inspect')
+    node.action_done(True)
+    assert node.state == 'OBSERVE' and 'spin' not in node.events
+    assert node.inspected == []
+    clock.now = 103.
+    node.stable_since = 101.
+    node.tick()
+    assert node.state == 'EXPLORE' and node.inspected == [(0.,0.,0.)]
+
+
+def test_frontier_arrival_observes_without_redundant_full_spin(mission):
+    node,_ = mission
+    node.action_done(True)
+    assert node.state == 'OBSERVE' and 'spin' not in node.events
+    assert len(node.visited) == 1
+
+
+def test_arrival_turns_to_camera_heading_before_observing(mission):
+    node,_ = mission
+    node.cfg['separate_final_yaw'] = True
+    node.goal = (1.,2.,math.pi/2,'inspect')
+    node.spin_action = object()
+    sent = []
+    node.send_action = lambda client,goal,kind:sent.append((goal.target_yaw,kind))
+    node.action_done(True)
+    assert sent==[(math.pi/2,'look')] and node.state=='SCAN'
+    assert node.inspected==[]
+    node.action_kind='look'
+    node.action_done(True)
+    assert node.state=='OBSERVE'
+
+
+def test_stationary_near_goal_cancels_before_recovery_turn(mission):
+    node,clock = mission
+    node.cfg['near_goal_recovery'] = True
+    node.goal = (.3,0.,math.pi/2,'inspect')
+    node.goal_handle = SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    node.tick()
+    assert node.state=='NAVIGATE' and 'cancel' not in node.events
+    clock.now,node.last_odom = 102.1,102.1
+    node.tick()
+    assert node.state=='CANCELING' and node.cancel_next=='FACE_GOAL'
+    assert node.near_goal_recoveries==1 and node.events==['cancel']
+    sent = []
+    node.spin_action = object()
+    node.send_action = lambda client,goal,kind:sent.append((goal.target_yaw,kind))
+    node.goal_handle = None
+    node.action_done(False)
+    assert node.state=='SCAN' and sent==[(math.pi/2,'look')]
+    assert node.inspected==[]
+
+
+@pytest.mark.parametrize('speed,angular,distance',[(.1,0.,.3),(0.,.1,.3),(0.,0.,.6)])
+def test_near_goal_recovery_does_not_cancel_motion_or_distant_goal(mission,speed,angular,distance):
+    node,clock = mission
+    node.cfg['near_goal_recovery'] = True
+    node.goal = (distance,0.,0.,'inspect')
+    node.speed,node.angular_speed = speed,angular
+    node.goal_handle = SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    node.near_goal_since = 90.
+    node.tick()
+    assert node.state=='NAVIGATE' and node.near_goal_since is None and not node.events
+
+
+def test_deadline_takes_priority_over_near_goal_recovery(mission):
+    node,clock = mission
+    node.cfg['near_goal_recovery'] = True
+    node.goal = (.3,0.,0.,'inspect')
+    node.near_goal_since = 590.
+    node.goal_handle = SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    clock.now,node.last_odom = 601.,601.
+    node.tick()
+    assert node.state=='FINISHING' and node.reason=='time_limit' and node.near_goal_recoveries==0
+
+
+def test_stationary_distant_goal_is_blocked_before_replanning(mission):
+    node,clock = mission
+    node.cfg['stationary_goal_timeout'] = 12.
+    node.goal_handle = SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    node.stable_since = 80.
+    node.tick()
+    assert node.state=='NAVIGATE' and not node.events
+    clock.now,node.last_odom = 102.,102.
+    node.tick()
+    assert node.state=='CANCELING' and node.events==['cancel']
+    assert node.blocked==[((1.,2.),102.)] and node.stationary_goal_cancellations==1
+    node.goal_handle = None
+    node.action_done(False)
+    assert node.state=='EXPLORE'
+
+
+def test_rear_goal_rotates_before_forward_only_navigation(mission):
+    node,_ = mission
+    node.spin_action = object()
+    sent = []
+    node.send_action = lambda client,goal,kind:sent.append((goal.target_yaw,kind))
+    node.navigate((-1.,0.,0.,'frontier'))
+    assert node.state == 'SCAN' and sent == [(math.pi,'align')]
+    continued = []
+    node.navigate = lambda goal,align:continued.append((goal,align))
+    node.action_kind = 'align'
+    node.action_done(True)
+    assert continued == [((-1.,0.,0.,'frontier'),False)]
+    assert not node.inspected  # A partial turn must not count as a full camera scan.
+
+
+def test_look_goal_turns_then_observes_without_marking_a_full_scan(mission):
+    node,_ = mission
+    node.spin_action = object()
+    sent = []
+    node.send_action = lambda client,goal,kind:sent.append((goal.target_yaw,kind))
+    node.navigate((0.,0.,math.pi/2,'look'))
+    assert sent==[(math.pi/2,'look')] and node.state=='SCAN'
+    node.action_kind='look'
+    node.action_done(True)
+    assert node.state=='OBSERVE' and not node.inspected
+
+
+def test_long_goal_uses_its_budget_without_weakening_mission_deadline(mission):
+    node,clock = mission
+    node.action_started,node.action_timeout = 0.,120.
+    node.goal_handle = SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    node.tick()
+    assert node.state == 'NAVIGATE'
+    clock.now = 121.
+    node.tick()
+    assert node.state == 'CANCELING' and 'cancel' in node.events
+
+
+def test_three_approached_ids_still_continue_mapping_until_deadline(mission):
+    node,_ = mission
+    node.cfg['finish_on_all_approached'] = False
+    for marker,x in [(7,5.),(15,8.),(32,11.)]:
+        for stamp in [1.,2.,3.]:
+            node.registry.add(marker,[x,5.],stamp,[0.,0.])
+    node.tick()
+    assert node.state == 'NAVIGATE'
+    for marker,x in [(7,5.),(15,8.),(32,11.)]:
+        node.registry.add(marker,[x,5.],4.,[x-1,5.])
+    node.tick()
+    assert node.state == 'NAVIGATE' and node.reason == 'running'
+
+
+def test_hardware_finishes_after_all_ids_are_confirmed_and_approached(mission):
+    node,_ = mission
+    node.goal_handle = SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    for marker,x in [(7,5.),(15,8.),(32,11.)]:
+        for stamp in [1.,2.,3.]:
+            node.registry.add(marker,[x,5.],stamp,[0.,0.])
+    node.tick()
+    assert node.state=='NAVIGATE' and not node.events
+    for marker,x in [(7,5.),(15,8.),(32,11.)]:
+        node.registry.add(marker,[x,5.],4.,[x-1,5.])
+    node.tick()
+    assert node.state=='FINISHING' and node.reason=='targets_complete'
+    assert 'cancel' in node.events and 'zero' in node.events
+
+
+def test_motion_detects_candidates_but_only_stationary_samples_update_map(mission):
+    node,clock = mission
+    node.state = 'SCAN'
+    message = SimpleNamespace(data=json.dumps(dict(stamp=100.,frame='map',robot=[0,0],ids=[7],
+                                                    detections=[dict(id=7,point=[1,1,0])])))
+    node.on_observations(message)
+    assert node.state == 'CANCELING'
+    assert node.registry.records() == []
+    node.state = 'OBSERVE'
+    node.stable_since = 99.
+    node.on_observations(message)
+    assert node.registry.records()[0]['id'] == 7
+
+
+def test_rgb_bearing_approach_uses_short_known_free_step(mission):
+    node,clock = mission
+    node.cfg['clearance'] = .30
+    from osp_project.core import Grid
+    node.grid = Grid(np.zeros((80,80),dtype=int),.05,(-2.,-2.,0.))
+    node.rgb_active,node.rgb_steps,node.rgb_until,node.rgb_approaches = 7,0,200.,0
+    node.rgb_candidates = {7:dict(yaw=0.,time=clock.now,hits=3)}
+    goals=[]
+    node.navigate=lambda g:goals.append(g)
+    assert node.approach_rgb_candidate(clock.now)
+    assert np.allclose(goals[0][:2],[.4,0.]) and goals[0][3]=='rgb_approach'
+    assert node.rgb_approaches==1 and not node.registry.records()
+
+
+def test_rgb_bearing_does_not_drive_into_unknown_or_use_stale_candidate(mission):
+    node,clock = mission
+    node.cfg['clearance'] = .30
+    from osp_project.core import Grid
+    node.grid = Grid(np.full((80,80),-1,dtype=int),.05,(-2.,-2.,0.))
+    node.rgb_active,node.rgb_steps,node.rgb_until,node.rgb_approaches = 7,0,200.,0
+    node.rgb_candidates = {7:dict(yaw=0.,time=clock.now,hits=3)}
+    node.navigate=lambda g:pytest.fail('must not drive into unknown space')
+    assert not node.approach_rgb_candidate(clock.now)
+    node.rgb_active=7
+    node.grid = Grid(np.zeros((80,80),dtype=int),.05,(-2.,-2.,0.))
+    assert not node.approach_rgb_candidate(clock.now+4.)
+
+
+def test_rgb_only_three_frames_cancel_exploration_without_inventing_position(mission):
+    node,clock = mission
+    node.cfg['rgb_candidate_approach']=True
+    node.rgb_candidates={}
+    node.rgb_active=None
+    node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    payload=dict(frame='map',robot=[0.,0.,0.],robot_yaw=0.,ids=[],detections=[],bearings=[dict(id=7,yaw=.1)])
+    for stamp in (99.8,99.9):
+        payload['stamp']=stamp
+        node.on_observations(SimpleNamespace(data=json.dumps(payload)))
+        assert node.state=='NAVIGATE'
+    payload['stamp']=100.
+    node.on_observations(SimpleNamespace(data=json.dumps(payload)))
+    assert node.state=='CANCELING' and node.rgb_active==7
+    assert 'cancel' in node.events and not node.registry.records()
+
+
+def test_first_decoded_id_stop_does_not_block_rgb_promotion_while_observing(mission):
+    node,clock=mission
+    node.cfg['rgb_candidate_approach']=True
+    node.rgb_candidates={};node.rgb_active=None
+    payload=dict(frame='map',robot=[0.,0.,0.],robot_yaw=0.,ids=[7],detections=[],
+                 bearings=[dict(id=7,yaw=.4)],stamp=99.6)
+    node.on_observations(SimpleNamespace(data=json.dumps(payload)))
+    assert node.state=='CANCELING' and 7 in node.candidate_cooldown
+    node.action_done(True)
+    assert node.state=='OBSERVE'
+    for stamp in (99.7,99.8):
+        payload['stamp']=stamp;node.on_observations(SimpleNamespace(data=json.dumps(payload)))
+    assert node.rgb_active==7 and node.state=='OBSERVE'
+    assert node.rgb_candidate_cooldown[7]==clock.now
+    assert node.rgb_candidate_activations==1
+    assert not node.registry.records()  # A bearing is not a measured map position.
+    node.rgb_active=None;node.state='NAVIGATE';payload['stamp']=99.9
+    node.on_observations(SimpleNamespace(data=json.dumps(payload)))
+    assert node.rgb_active is None  # Retain the bounded RGB retry cooldown.
+
+
+def test_finished_frontier_is_cancelled_without_extra_wall_scan(mission):
+    node,clock=mission
+    from osp_project.core import Grid
+    cells=np.zeros((60,60),dtype=int)
+    cells[0,:]=cells[-1,:]=100
+    cells[:,0]=cells[:,-1]=100
+    node.grid=Grid(cells,.1,(0.,0.,0.))
+    node.cfg.update(retire_stale_frontiers=True,frontier_min_gain=1.5)
+    node.retired_frontiers=0
+    node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    node.tick()
+    assert node.state=='CANCELING' and node.cancel_next=='EXPLORE'
+    assert node.retired_frontiers==1 and 'cancel' in node.events
+
+
+def test_translation_watchdog_catches_spinning_without_forward_progress(mission):
+    node,clock=mission
+    node.cfg['translation_stall_timeout']=15.
+    node.progress_anchor=np.array([0.,0.])
+    node.progress_since=70.
+    node.translation_stalls=0
+    node.speed,node.angular_speed=0.,.4
+    node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    node.tick()
+    assert node.translation_stalls==1 and node.state=='CANCELING'
+    assert node.cancel_next=='EXPLORE' and node.blocked
+
+
+def test_ros_mission_budget_is_independent_of_wall_clock_and_freezes_on_finish(mission):
+    node,wall=mission
+    node.cfg['mission_time_source']='ros'
+    node.started_ros=20.
+    sim=SimpleNamespace(now=120.)
+    node.get_clock=lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=int(sim.now*1e9)))
+    node.state='OBSERVE'
+    node.observe_until=1e9
+    wall.now=1000.
+    node.tick()
+    assert node.state=='OBSERVE' and node.mission_elapsed()==pytest.approx(100.)
+    sim.now=620.
+    node.tick()
+    assert node.state=='FINISHING' and node.reason=='time_limit'
+    assert node.mission_elapsed()==pytest.approx(600.)
+    sim.now=650.
+    assert node.mission_elapsed()==pytest.approx(600.)
+
+
+def test_reached_approach_records_view_instead_of_blocking_navigation_area(mission):
+    node,clock=mission
+    node.goal=(1.,2.,0.,'approach')
+    node.action_done(True)
+    assert node.state=='OBSERVE' and not node.blocked
+    clock.now=node.observe_until+1.
+    node.stable_since=clock.now-2.
+    node.robot_pose=lambda:np.array([1.,2.,0.])
+    node.tick()
+    assert node.state=='EXPLORE' and not node.blocked
+    assert len(node.approach_views)==1 and np.allclose(node.approach_views[0][0],[1.,2.])
+    node.action_done(False)
+    assert len(node.blocked)==1  # A real navigation failure still blocks the area.
+
+
+def test_stale_rgb_returns_once_to_observed_view_without_metric_target(mission):
+    node,clock=mission
+    node.cfg.update(clearance=.3,rgb_reacquire_view=True)
+    node.grid=Grid(np.zeros((80,80),dtype=int),.05,(-2.,-2.,0.))
+    node.rgb_active,node.rgb_steps,node.rgb_until=32,0,135.
+    node.rgb_candidates={32:dict(yaw=.5,time=96.,view=(.3,0.,.2))}
+    goals=[];node.navigate=lambda g:goals.append(g)
+    assert node.approach_rgb_candidate(clock.now)
+    assert goals==[(.3,0.,.2,'rgb_reacquire')]
+    assert node.rgb_reacquisitions==1 and not node.registry.records()
+    assert not node.approach_rgb_candidate(clock.now+1)
+    assert node.rgb_end_reason=='stale_after_reacquire'
+
+
+@pytest.mark.parametrize('unsafe', ['unknown','far','expired'])
+def test_rgb_recovery_rejects_unsafe_or_expired_view(mission,unsafe):
+    node,clock=mission
+    node.cfg.update(clearance=.3,rgb_reacquire_view=True)
+    node.grid=Grid(np.full((160,160),-1 if unsafe=='unknown' else 0,dtype=int),.05,(-4.,-4.,0.))
+    node.rgb_active,node.rgb_steps,node.rgb_until=32,0,99. if unsafe=='expired' else 135.
+    node.rgb_candidates={32:dict(yaw=.5,time=96.,view=(3. if unsafe=='far' else .3,0.,.2))}
+    node.navigate=lambda g:pytest.fail('unsafe recovery goal')
+    assert not node.approach_rgb_candidate(clock.now)
+    assert node.rgb_active is None
+
+
+def test_rgb_loss_cancels_motion_but_retains_candidate_for_recovery(mission):
+    node,clock=mission
+    node.cfg['rgb_reacquire_view']=True
+    node.rgb_active,node.rgb_until=32,135.
+    node.rgb_candidates={32:dict(time=96.)}
+    node.cancel_action=lambda:node.events.append('cancel')
+    node.tick()
+    assert node.state=='CANCELING' and node.rgb_active==32
+    assert 'cancel' in node.events
+
+
+def test_rgb_keep_view_steps_toward_marker_without_large_centering_spin(mission):
+    node,clock=mission
+    node.cfg.update(clearance=.3,rgb_keep_view=True)
+    node.grid=Grid(np.zeros((80,80),dtype=int),.05,(-2.,-2.,0.))
+    node.rgb_active,node.rgb_steps,node.rgb_until,node.rgb_approaches=32,0,135.,0
+    node.rgb_candidates={32:dict(yaw=.5,time=100.)}
+    goals=[];node.navigate=lambda g:goals.append(g)
+    assert node.approach_rgb_candidate(clock.now)
+    assert goals[0][3]=='rgb_approach' and goals[0][2]==0.
+    assert np.allclose(goals[0][:2],.4*np.array([math.cos(.5),math.sin(.5)]))
+    assert not node.registry.records()
+
+
+def test_rgb_keep_view_waits_for_fresh_frame_then_expires(mission):
+    node,clock=mission
+    node.cfg.update(clearance=.3,rgb_keep_view=True)
+    node.rgb_active,node.rgb_steps,node.rgb_until=32,0,135.
+    node.rgb_candidates={32:dict(yaw=.5,time=99.)}
+    node.navigate=lambda g:pytest.fail('old frame cannot command motion')
+    assert node.approach_rgb_candidate(clock.now)
+    assert not node.approach_rgb_candidate(clock.now+3.)
+    assert node.rgb_end_reason=='stale'
+
+
+def test_rgb_keep_view_limits_rotation_for_large_bearing_error(mission):
+    node,clock=mission
+    node.cfg.update(rgb_keep_view=True)
+    node.rgb_active,node.rgb_steps,node.rgb_until=32,0,135.
+    node.rgb_candidates={32:dict(yaw=.8,time=100.)}
+    goals=[];node.navigate=lambda g:goals.append(g)
+    assert node.approach_rgb_candidate(clock.now)
+    assert goals==[(0.,0.,.15,'look')]
+
+
+@pytest.mark.parametrize('bearing',[.6,.8,-.8])
+def test_visible_edge_marker_skips_both_centering_and_navigation_alignment(mission,bearing):
+    node,clock=mission
+    node.cfg.update(clearance=.3,rgb_keep_view=True,rgb_edge_step=True)
+    node.grid=Grid(np.zeros((80,80),dtype=int),.05,(-2.,-2.,0.))
+    node.rgb_active,node.rgb_steps,node.rgb_until,node.rgb_approaches=32,0,135.,0
+    node.rgb_candidates={32:dict(yaw=bearing,time=100.)}
+    goals=[];node.navigate=lambda g,align=True:goals.append((g,align))
+    assert node.approach_rgb_candidate(clock.now)
+    goal,align=goals[0]
+    assert goal[3]=='rgb_approach' and goal[2]==0. and align is False
+    assert np.allclose(goal[:2],.4*np.array([math.cos(bearing),math.sin(bearing)]))
+    assert not node.registry.records()
+
+
+@pytest.mark.parametrize('blocked',[True,False])
+def test_edge_tracking_rejects_unknown_space_and_backward_bearing(mission,blocked):
+    node,clock=mission
+    node.cfg.update(clearance=.3,rgb_keep_view=True,rgb_edge_step=True)
+    node.grid=Grid(np.full((80,80),-1 if blocked else 0,dtype=int),.05,(-2.,-2.,0.))
+    node.rgb_active,node.rgb_steps,node.rgb_until,node.rgb_approaches=32,0,135.,0
+    node.rgb_candidates={32:dict(yaw=.8 if blocked else 2.,time=100.)}
+    node.navigate=lambda *a,**kw:pytest.fail('unsafe tracking motion')
+    assert not node.approach_rgb_candidate(clock.now)
+    assert node.rgb_end_reason==('no_safe_step' if blocked else 'bearing_behind_robot')

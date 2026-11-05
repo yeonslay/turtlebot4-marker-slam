@@ -1,0 +1,742 @@
+"""Single owner of Nav2 goals; asynchronous actions keep deadlines responsive."""
+import json
+import math
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import rclpy
+from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped, Twist, TwistStamped
+from nav2_msgs.action import NavigateToPose, Spin
+from nav_msgs.msg import OccupancyGrid, Odometry
+from rclpy.action import ActionClient
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.time import Time
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import String
+from std_srvs.srv import Trigger
+from tf2_ros import Buffer, TransformListener
+
+from osp_project.core import (Grid, TargetRegistry, plan_mission_goal, rotation,
+                              camera_surface_evidence, observed_surface_mask)
+
+
+def yaw(q):
+    return math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z))
+
+
+def grid_from_msg(msg):
+    p = msg.info.origin
+    return Grid(np.array(msg.data,dtype=np.int16).reshape(msg.info.height,msg.info.width),
+                msg.info.resolution,(p.position.x,p.position.y,yaw(p.orientation)))
+
+
+class Mission(Node):
+    def __init__(self):
+        super().__init__('mission')
+        defaults = dict(map_frame='map',base_frame='base_link',odom_frame='odom',
+                        map_topic='/map',scan_topic='/scan',odom_topic='/odom',
+                        cmd_vel_topic='/cmd_vel',stamped_cmd_vel=True,
+                        duration=600.0,target_count=3,finish_on_all_approached=True,clearance=.30,
+                        mission_time_source='steady',
+                        sensor_timeout=2.0,map_timeout=15.0,goal_timeout=50.0,
+                        confirmation_hits=5,observation_dwell=2.0,
+                        target_association_radius=.35,
+                        blocked_ttl=60.0,visited_ttl=120.0,
+                        mapping_weight=.4,mapping_gain_cap=4.0,local_goal_radius=6.0,surface_standoff=1.5,
+                        camera_observation_range=2.2,
+                        record_transit_views=False,rgb_candidate_approach=False,frontier_first=False,
+                        grounded_surface_coverage=False,rgb_reacquire_view=False,rgb_keep_view=False,rgb_edge_step=False,
+                        complete_nearby_object=False,
+                        global_object_revisit=False,
+                        opportunistic_box_range=0.,frontier_min_gain=.5,retire_stale_frontiers=False,
+                        translation_stall_timeout=0.,
+                        object_completion_range=0.,
+                        confirmed_box_discount=1.,
+                        nearby_box_inspection=False,
+                        compact_surface_weight=1.0,
+                        separate_final_yaw=False,
+                        near_goal_recovery=True,
+                        stationary_goal_timeout=0.0,
+                        viewpoint_routing=False,
+                        route_commitment=0,
+                        paired_box_views=False,
+                        box_view_interval=0,
+                        avoid_box_backtracking=False,
+                        start_origin_tolerance=.30,start_heading_tolerance=.25)
+        for key,value in defaults.items():
+            self.declare_parameter(key,value)
+        self.cfg = {key:self.get_parameter(key).value for key in defaults}
+        if self.cfg['mission_time_source'] not in ('steady','ros'):
+            raise ValueError('mission_time_source must be steady or ros')
+        if self.cfg['duration'] <= 0 or self.cfg['target_count'] < 1:
+            raise ValueError('duration and target_count must be positive')
+        if self.cfg['box_view_interval'] < 0:
+            raise ValueError('box_view_interval must be non-negative')
+        if self.cfg['stationary_goal_timeout'] < 0:
+            raise ValueError('stationary_goal_timeout must be non-negative')
+        self.buffer = Buffer()
+        self.listener = TransformListener(self.buffer,self)
+        self.nav = ActionClient(self,NavigateToPose,'/navigate_to_pose')
+        self.spin_action = ActionClient(self,Spin,'/spin')
+        latched = QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                             reliability=ReliabilityPolicy.RELIABLE)
+        self.status_pub = self.create_publisher(String,'/osp/status',latched)
+        velocity_type = TwistStamped if self.cfg['stamped_cmd_vel'] else Twist
+        self.stop_pub = self.create_publisher(velocity_type,self.cfg['cmd_vel_topic'],10)
+        self.create_subscription(OccupancyGrid,self.cfg['map_topic'],self.on_map,latched)
+        self.create_subscription(Odometry,self.cfg['odom_topic'],self.on_odom,qos_profile_sensor_data)
+        self.create_subscription(LaserScan,self.cfg['scan_topic'],self.on_scan,qos_profile_sensor_data)
+        self.create_subscription(String,'/osp/observations',self.on_observations,10)
+        self.create_subscription(String,'/osp/recorder_ready',self.on_recorder,10)
+        self.create_service(Trigger,'/osp/start',self.start)
+        self.create_service(Trigger,'/osp/stop',self.stop)
+        self.state,self.reason = 'READY','waiting_for_start'
+        self.grid = None
+        self.last_map = self.last_scan = self.last_odom = self.last_camera = self.last_recorder = -math.inf
+        self.speed,self.angular_speed = math.inf,math.inf
+        self.stable_since = None
+        self.started = None
+        self.ended = None
+        self.registry = TargetRegistry(min_hits=self.cfg['confirmation_hits'],
+                                       association_radius=self.cfg['target_association_radius'])
+        self.visited,self.blocked = [],[]
+        self.approach_views = []
+        self.inspected = []
+        self.transit_views = []
+        self.surface_observations = np.empty((0,4))
+        self.coverage_frames = []
+        self.last_coverage_stamp = -math.inf
+        self.rgb_candidates = {}
+        self.rgb_active = None
+        self.rgb_steps = 0
+        self.rgb_until = 0.
+        self.rgb_approaches = 0
+        self.rgb_reacquired = False
+        self.rgb_reacquisitions = 0
+        self.rgb_end_reason = None
+        self.last_frontier_check = 0.
+        self.retired_frontiers = 0
+        self.progress_anchor = None
+        self.progress_since = 0.
+        self.translation_stalls = 0
+        self.near_goal_since = None
+        self.near_goal_recoveries = 0
+        self.stationary_goal_cancellations = 0
+        self.scan_free_polygon = None
+        self.plan_diagnostic = {}
+        self.route_tail = []
+        self.goal = None
+        self.goal_handle = None
+        self.pending = False
+        self.cancel_requested = False
+        self.action_started = 0.0
+        self.action_timeout = self.cfg['goal_timeout']
+        self.action_kind = ''
+        self.cancel_next = 'EXPLORE'
+        self.observe_until = 0.0
+        self.candidate_cooldown = {}
+        self.rgb_candidate_cooldown = {}
+        self.rgb_candidate_activations = 0
+        self.stopped_since = None
+        self.run_id = None
+        self.last_select = 0.0
+        self.planner = ThreadPoolExecutor(max_workers=1)
+        self.plan_future = None
+        self.create_timer(.1,self.tick)
+        self.create_timer(.5,self.publish_status)
+
+    def on_map(self,msg):
+        if msg.header.frame_id == self.cfg['map_frame'] and msg.info.resolution > 0:
+            self.grid = grid_from_msg(msg)
+            self.last_map = time.monotonic()
+
+    def stamp_fresh(self,stamp):
+        age = (self.get_clock().now()-Time.from_msg(stamp)).nanoseconds/1e9
+        return 0 <= age < self.cfg['sensor_timeout']
+
+    def on_scan(self,msg):
+        ranges = np.asarray(msg.ranges)
+        if self.stamp_fresh(msg.header.stamp) and np.count_nonzero(
+                np.isfinite(ranges) & (ranges >= msg.range_min) & (ranges <= msg.range_max)) >= 4:
+            self.last_scan = time.monotonic()
+            usable = (np.isfinite(ranges) & (ranges >= msg.range_min)) | np.isposinf(ranges)
+            full_sweep = abs(msg.angle_increment)*max(0,len(ranges)-1) >= 6.0
+            if full_sweep and np.all(usable) and self.buffer.can_transform(
+                    self.cfg['map_frame'],msg.header.frame_id,Time.from_msg(msg.header.stamp)):
+                tf = self.buffer.lookup_transform(self.cfg['map_frame'],msg.header.frame_id,
+                                                 Time.from_msg(msg.header.stamp)).transform
+                radii = np.maximum(0,np.minimum(ranges,min(.9,msg.range_max))-.08)
+                angles = msg.angle_min+np.arange(len(ranges))*msg.angle_increment
+                points = np.column_stack((radii*np.cos(angles),radii*np.sin(angles),np.zeros(len(ranges))))
+                q,t = tf.rotation,tf.translation
+                points = points @ rotation([q.x,q.y,q.z,q.w]).T+[t.x,t.y,t.z]
+                self.scan_free_polygon = (points[:,:2],time.monotonic())
+
+    def on_odom(self,msg):
+        if self.stamp_fresh(msg.header.stamp):
+            self.last_odom = time.monotonic()
+            self.speed = math.hypot(msg.twist.twist.linear.x,msg.twist.twist.linear.y)
+            self.angular_speed = abs(msg.twist.twist.angular.z)
+            if self.speed > .03 or self.angular_speed > .05:
+                self.stable_since = None
+            elif self.stable_since is None:
+                self.stable_since = time.monotonic()
+
+    def on_recorder(self,msg):
+        if msg.data == 'ready':
+            self.last_recorder = time.monotonic()
+
+    def on_observations(self,msg):
+        data = json.loads(msg.data)
+        age = self.get_clock().now().nanoseconds/1e9-data['stamp']
+        if data['frame'] != self.cfg['map_frame'] or not 0 <= age < self.cfg['sensor_timeout']:
+            return
+        self.last_camera = time.monotonic()
+        if self.started is None or self.state in ('FINISHING','FINISHED'):
+            return
+        # Detect IDs during motion, but fuse metric positions only after settling.
+        if self.stable_since is not None and time.monotonic()-self.stable_since >= .5:
+            for detection in data['detections']:
+                self.registry.add(detection['id'],detection['point'],data['stamp'],data['robot'])
+        completed = {r['id'] for r in self.registry.records() if r['confirmed'] and r['approached']}
+        if self.cfg.get('rgb_candidate_approach',False):
+            now = time.monotonic()
+            for bearing in data.get('bearings',[]):
+                marker_id,angle = bearing['id'],bearing['yaw']
+                if marker_id in completed or not math.isfinite(angle):
+                    continue
+                old = self.rgb_candidates.get(marker_id)
+                consistent = old and now-old['time']<1.0 and abs(math.atan2(
+                    math.sin(angle-old['yaw']),math.cos(angle-old['yaw'])))<.2
+                hits = old['hits']+1 if consistent and data['stamp']>old['stamp'] else 1
+                self.rgb_candidates[marker_id] = dict(yaw=angle,time=now,hits=hits,stamp=data['stamp'],
+                    view=(*data['robot'][:2],data.get('robot_yaw',angle)))
+                if (hits>=3 and self.rgb_active is None and self.state in ('NAVIGATE','SCAN','EXPLORE','OBSERVE')
+                        and now-self.rgb_candidate_cooldown.get(marker_id,-math.inf)>30):
+                    self.rgb_active,self.rgb_steps,self.rgb_until = marker_id,0,now+35
+                    self.rgb_reacquired = False
+                    self.rgb_end_reason = None
+                    # A first-frame stop must not suppress promotion of the
+                    # following consistent RGB frames into an active approach.
+                    self.rgb_candidate_cooldown[marker_id] = now
+                    self.rgb_candidate_activations = getattr(self,'rgb_candidate_activations',0)+1
+                    self.cancel_next,self.state = 'OBSERVE','CANCELING'
+                    if self.pending or self.goal_handle is not None:
+                        self.cancel_action()
+                    else:
+                        self.state,self.observe_until = 'OBSERVE',now+self.cfg['observation_dwell']
+                    break
+        novel = [i for i in data['ids'] if i not in completed and
+                 time.monotonic()-self.candidate_cooldown.get(i,-math.inf) > 15]
+        if self.cfg.get('grounded_surface_coverage',False):
+            self.record_camera_coverage(data,age,novel)
+        # Credit processed camera frames during slow, straight travel. Keep metric
+        # marker fusion stationary and do not credit a view while stopping for an ID.
+        if (self.cfg.get('record_transit_views',False) and self.state == 'NAVIGATE'
+                and not novel and age<=.25 and time.monotonic()-self.last_odom<=.5
+                and .03<self.speed<=.26 and self.angular_speed<.10):
+            pose = (*data['robot'][:2],data['robot_yaw'])
+            if not self.transit_views or np.linalg.norm(np.asarray(pose[:2])-self.transit_views[-1][:2])>=.4:
+                self.transit_views.append(pose)
+        if novel and self.state in ('NAVIGATE','SCAN') and getattr(self,'rgb_active',None) is None:
+            for i in novel:
+                self.candidate_cooldown[i] = time.monotonic()
+            self.cancel_next = 'OBSERVE'
+            self.state = 'CANCELING'
+            self.cancel_action()
+
+    def record_camera_coverage(self,data,age,novel):
+        # No completed-action or hypothetical full-circle observation credit.
+        # Three distinct fresh frames must agree before a mapped face is retired.
+        stamp = data['stamp']
+        stationary = self.speed<=.03 and self.angular_speed<=.7
+        moving = (self.cfg.get('record_transit_views',False) and self.state=='NAVIGATE'
+                  and .03<self.speed<=.26 and self.angular_speed<.1)
+        if (self.grid is None or novel or age>.25 or time.monotonic()-self.last_odom>.5
+                or not (stationary or moving)):
+            self.coverage_frames = []
+            return
+        if stamp-self.last_coverage_stamp<.15:
+            return
+        self.last_coverage_stamp = stamp
+        pose = (*data['robot'][:2],data['robot_yaw'])
+        self.coverage_frames = [(s,p) for s,p in self.coverage_frames if stamp-s<=.8][-2:]+[(stamp,pose)]
+        if len(self.coverage_frames)<3:
+            return
+        seen = camera_surface_evidence(self.grid,[p for _,p in self.coverage_frames],
+                                       self.cfg['camera_observation_range']*(.8 if moving else 1.))
+        new = seen[~observed_surface_mask(seen,self.surface_observations)]
+        if len(new):
+            self.surface_observations = np.concatenate((self.surface_observations,new))
+
+    def robot_pose(self):
+        if not self.buffer.can_transform(self.cfg['map_frame'],self.cfg['base_frame'],Time()):
+            return None
+        tf = self.buffer.lookup_transform(self.cfg['map_frame'],self.cfg['base_frame'],Time())
+        if not self.stamp_fresh(tf.header.stamp):
+            return None
+        p = tf.transform.translation
+        return np.array([p.x,p.y,yaw(tf.transform.rotation)])
+
+    def approach_rgb_candidate(self,now):
+        """Take bounded Nav2 steps on known free space; a bearing is not a map point."""
+        marker_id = self.rgb_active
+        candidate = self.rgb_candidates.get(marker_id)
+        confirmed = any(r['id']==marker_id and r['confirmed'] for r in self.registry.records())
+        reason = ('confirmed' if confirmed else 'missing' if candidate is None else
+                  'budget' if now>self.rgb_until else 'step_limit' if self.rgb_steps>=4 else None)
+        if reason:
+            self.rgb_end_reason,self.rgb_active = reason,None
+            return False
+        pose = self.robot_pose()
+        if pose is None:
+            self.rgb_end_reason,self.rgb_active = 'pose_unavailable',None
+            return False
+        if now-candidate['time']>3.0:
+            # Return to the actual camera viewpoint once, never to an invented
+            # marker position. Revalidate against the latest occupancy map.
+            view = candidate.get('view')
+            if (self.cfg.get('rgb_reacquire_view',False) and view is not None
+                    and not getattr(self,'rgb_reacquired',False)):
+                safe,distances = self.grid.reachable(pose[:2],self.cfg['clearance'])
+                r,c = self.grid.index(*view[:2])
+                if (self.grid.inside(r,c) and safe[r,c] and distances[r,c]<=2.0
+                        and self.grid.line_clear(pose[:2],view[:2],allow_unknown=False)):
+                    self.rgb_reacquired = True
+                    self.rgb_reacquisitions = getattr(self,'rgb_reacquisitions',0)+1
+                    self.navigate((*view,'rgb_reacquire'))
+                    return True
+            self.rgb_end_reason,self.rgb_active = 'stale_after_reacquire' if getattr(self,'rgb_reacquired',False) else 'stale',None
+            return False
+        angle = candidate['yaw']
+        error = math.atan2(math.sin(angle-pose[2]),math.cos(angle-pose[2]))
+        keep_view = self.cfg.get('rgb_keep_view',False)
+        if keep_view and now-candidate['time']>.75:
+            # Wait for a new decoded frame before a tracking step. Existing
+            # stale/budget checks bound this wait; never chase an old bearing.
+            self.observe_until = now+.25
+            return True
+        edge_step = keep_view and self.cfg.get('rgb_edge_step',False)
+        if edge_step and abs(error)>=math.pi/2:
+            self.rgb_end_reason,self.rgb_active = 'bearing_behind_robot',None
+            return False
+        # A fresh decoded ID already proves visibility, including the image edge.
+        # Do not lose it by forcing a centering spin before the first short step.
+        if not edge_step and abs(error)>(.55 if keep_view else .18):
+            heading = pose[2]+max(-.15,min(.15,error)) if keep_view else angle
+            self.navigate((*pose[:2],heading,'look'))
+            return True
+        safe,distances = self.grid.reachable(pose[:2],self.cfg['clearance'])
+        direction = np.array([math.cos(angle),math.sin(angle)])
+        for distance in (.4,.25):
+            point = pose[:2]+distance*direction
+            r,c = self.grid.index(*point)
+            if (self.grid.inside(r,c) and safe[r,c] and np.isfinite(distances[r,c])
+                    and self.grid.line_clear(pose[:2],point,allow_unknown=False)):
+                self.rgb_steps += 1
+                self.rgb_approaches += 1
+                # Preserve the camera heading while translating toward a visible
+                # marker, so a full centering spin does not lose a tiny ID.
+                goal = (*point,float(pose[2]) if keep_view else angle,'rgb_approach')
+                if edge_step:
+                    # Also bypass navigate()'s generic >0.7-rad pre-alignment.
+                    # Nav2 still owns collision-checked differential-drive motion.
+                    self.navigate(goal,align=False)
+                else:
+                    self.navigate(goal)
+                return True
+        self.rgb_end_reason,self.rgb_active = 'no_safe_step',None
+        return False
+
+    def health(self):
+        now = time.monotonic()
+        if self.grid is None or now-self.last_map > self.cfg['map_timeout']:
+            return 'map_missing_or_stale'
+        for name,last in [('scan',self.last_scan),('odom',self.last_odom),
+                          ('camera_localization',self.last_camera),('recorder',self.last_recorder)]:
+            if now-last > self.cfg['sensor_timeout']:
+                return name+'_missing_or_stale'
+        if self.robot_pose() is None:
+            return 'tf_missing_or_stale'
+        if not self.nav.server_is_ready() or not self.spin_action.server_is_ready():
+            return 'nav2_actions_not_ready'
+        return None
+
+    def start(self,request,response):
+        if self.state != 'READY':
+            response.message = 'Already started. Relaunch for a new independent trial.'
+            return response
+        problem = self.health()
+        if problem:
+            response.message = problem
+            return response
+        pose = self.robot_pose()
+        if np.linalg.norm(pose[:2]) > self.cfg['start_origin_tolerance'] or abs(pose[2]) > self.cfg['start_heading_tolerance']:
+            response.message = 'Start pose is not map origin. Restart fresh SLAM at the designated start pose.'
+            return response
+        if self.speed > .02 or self.angular_speed > .03:
+            response.message = 'Robot must be stationary before start.'
+            return response
+        self.started = time.monotonic()
+        self.started_ros = self.get_clock().now().nanoseconds*1e-9
+        self.ended_ros = None
+        self.run_id = time.strftime('%Y%m%d_%H%M%S')+'_'+str(time.time_ns())[-6:]
+        self.state,self.reason = 'EXPLORE','running'
+        self.publish_status()
+        response.success,response.message = True,f"Started {self.cfg['duration']:g}-second autonomous mission."
+        return response
+
+    def stop(self,request,response):
+        if self.started is not None:
+            self.finish('operator_stop')
+        response.success,response.message = True,'Stop requested; waiting for action cancellation and stationary odometry.'
+        return response
+
+    def send_action(self,client,goal,kind):
+        if self.pending or self.goal_handle is not None:
+            return
+        self.pending,self.cancel_requested = True,False
+        self.action_started,self.action_kind = time.monotonic(),kind
+        self.near_goal_since = None
+        self.action_timeout = self.cfg['goal_timeout']
+        if kind == 'navigate':
+            self.progress_anchor = self.robot_pose()[:2].copy()
+            self.progress_since = time.monotonic()
+            distance = np.linalg.norm(np.asarray(self.goal[:2])-self.robot_pose()[:2])
+            self.action_timeout = max(self.action_timeout,20.+distance/.10)
+        future = client.send_goal_async(goal)
+        future.add_done_callback(self.accepted)
+
+    def accepted(self,future):
+        self.pending = False
+        handle = future.result()
+        if not handle.accepted:
+            self.action_done(False)
+            return
+        self.goal_handle = handle
+        handle.get_result_async().add_done_callback(self.result)
+        if self.state in ('CANCELING','FINISHING','FINISHED'):
+            self.cancel_action()
+
+    def result(self,future):
+        success = future.result().status == GoalStatus.STATUS_SUCCEEDED
+        self.goal_handle,self.cancel_requested = None,False
+        self.action_done(success)
+
+    def action_done(self,success):
+        if self.state in ('FINISHING','FINISHED'):
+            return
+        if self.state == 'CANCELING':
+            if self.cancel_next == 'FACE_GOAL':
+                self.face_goal()
+                return
+            self.state = self.cancel_next
+            self.observe_until = time.monotonic()+self.cfg['observation_dwell']
+            return
+        if not success:
+            if self.goal is not None:
+                self.blocked.append((self.goal[:2],time.monotonic()))
+            self.state = 'EXPLORE'
+            self.last_select = time.monotonic()
+        elif self.action_kind == 'align':
+            self.navigate(self.goal,align=False)
+        elif self.action_kind == 'navigate':
+            if self.goal[3] == 'frontier':
+                pose = self.robot_pose()
+                if pose is not None:
+                    self.visited.append((pose[:2],time.monotonic()))
+            if self.cfg['separate_final_yaw']:
+                self.face_goal()
+            else:
+                self.state = 'OBSERVE'
+                self.observe_until = time.monotonic()+self.cfg['observation_dwell']
+        elif self.action_kind == 'look':
+            self.state = 'OBSERVE'
+            self.observe_until = time.monotonic()+self.cfg['observation_dwell']
+        else:
+            pose = self.robot_pose()
+            if pose is not None:
+                self.visited.append((pose[:2],time.monotonic()))
+                if not self.cfg.get('grounded_surface_coverage',False):
+                    self.inspected.append((float(pose[0]),float(pose[1]),None))
+            self.state = 'OBSERVE'
+            self.observe_until = time.monotonic()+self.cfg['observation_dwell']
+
+    def cancel_action(self):
+        if self.goal_handle is not None and not self.cancel_requested:
+            self.cancel_requested = True
+            self.goal_handle.cancel_goal_async()
+
+    def begin_spin(self):
+        self.state = 'SCAN'
+        goal = Spin.Goal()
+        goal.target_yaw = 2*math.pi
+        goal.time_allowance.sec = 40
+        self.send_action(self.spin_action,goal,'spin')
+
+    def navigate(self,goal,align=True):
+        self.goal,self.state = goal,'NAVIGATE'
+        pose = self.robot_pose()
+        if goal[3] == 'look':
+            self.face_goal()
+            return
+        heading = math.atan2(goal[1]-pose[1],goal[0]-pose[0])-pose[2]
+        heading = math.atan2(math.sin(heading),math.cos(heading))
+        if align and np.linalg.norm(np.asarray(goal[:2])-pose[:2]) > .3 and abs(heading) > .7:
+            self.state = 'SCAN'
+            rotation_goal = Spin.Goal()
+            rotation_goal.target_yaw = heading
+            rotation_goal.time_allowance.sec = 40
+            self.send_action(self.spin_action,rotation_goal,'align')
+            return
+        msg = NavigateToPose.Goal()
+        msg.pose = PoseStamped()
+        msg.pose.header.frame_id = self.cfg['map_frame']
+        msg.pose.header.stamp = self.get_clock().now().to_msg()
+        msg.pose.pose.position.x,msg.pose.pose.position.y = float(goal[0]),float(goal[1])
+        # MPPI owns translation. A collision-checked Spin owns the final camera yaw.
+        travel_yaw = math.atan2(goal[1]-pose[1],goal[0]-pose[0]) if self.cfg['separate_final_yaw'] else goal[2]
+        msg.pose.pose.orientation.z = math.sin(travel_yaw/2)
+        msg.pose.pose.orientation.w = math.cos(travel_yaw/2)
+        self.send_action(self.nav,msg,'navigate')
+
+    def face_goal(self):
+        pose = self.robot_pose()
+        delta = math.atan2(math.sin(self.goal[2]-pose[2]),math.cos(self.goal[2]-pose[2]))
+        if abs(delta)<.1:
+            self.state = 'OBSERVE'
+            self.observe_until = time.monotonic()+self.cfg['observation_dwell']
+        else:
+            self.state = 'SCAN'
+            rotation_goal = Spin.Goal()
+            rotation_goal.target_yaw = delta
+            rotation_goal.time_allowance.sec = 40
+            self.send_action(self.spin_action,rotation_goal,'look')
+
+    def zero_velocity(self):
+        if self.cfg['stamped_cmd_vel']:
+            msg = TwistStamped()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = self.cfg['base_frame']
+        else:
+            msg = Twist()
+        self.stop_pub.publish(msg)
+
+    def finish(self,reason):
+        if self.state in ('FINISHING','FINISHED'):
+            return
+        self.state,self.reason = 'FINISHING',reason
+        self.ended = time.monotonic()
+        self.ended_ros = self.get_clock().now().nanoseconds*1e-9
+        self.cancel_action()
+        self.zero_velocity()
+        self.publish_status()
+
+    def tick(self):
+        now = time.monotonic()
+        if self.started is None:
+            return
+        if self.state in ('FINISHING','FINISHED'):
+            self.cancel_action()
+            self.zero_velocity()
+            stationary = now-self.last_odom < self.cfg['sensor_timeout'] and self.speed < .02 and self.angular_speed < .03
+            if self.pending or self.goal_handle is not None or not stationary:
+                self.stopped_since = None
+            elif self.stopped_since is None:
+                self.stopped_since = now
+            elif now-self.stopped_since > 1.0:
+                self.state = 'FINISHED'
+            return
+        if self.mission_elapsed() >= self.cfg['duration']:
+            self.finish('time_limit')
+            return
+        problem = self.health()
+        if problem:
+            self.finish(problem)
+            return
+        records = self.registry.records()
+        if getattr(self,'rgb_active',None) is not None and self.state in ('NAVIGATE','SCAN'):
+            candidate = self.rgb_candidates.get(self.rgb_active)
+            recalling = (self.cfg.get('rgb_reacquire_view',False) and self.goal is not None
+                         and self.goal[3]=='rgb_reacquire')
+            # Give the bounded recovery action time to finish. No translation
+            # toward an old bearing is allowed: OBSERVE must obtain fresh RGB.
+            stale = candidate is not None and now-candidate['time']>3.0 and not recalling
+            if candidate is None or stale or now>self.rgb_until:
+                if not (stale and self.cfg.get('rgb_reacquire_view',False) and now<=self.rgb_until):
+                    self.rgb_end_reason = 'budget' if now>self.rgb_until else 'stale' if stale else 'missing'
+                    self.rgb_active = None
+                self.state,self.cancel_next = 'CANCELING','OBSERVE'
+                self.cancel_action()
+                return
+        approached = sum(record['confirmed'] and record['approached'] for record in records)
+        if self.cfg['finish_on_all_approached'] and approached>=self.cfg['target_count']:
+            self.finish('targets_complete')
+            return
+        stationary_timeout = self.cfg['stationary_goal_timeout']
+        navigating = self.state=='NAVIGATE' and self.goal_handle is not None and self.action_kind=='navigate'
+        if navigating and self.cfg.get('translation_stall_timeout',0.)>0:
+            position = self.robot_pose()[:2]
+            if self.progress_anchor is None or np.linalg.norm(position-self.progress_anchor)>.12:
+                self.progress_anchor,self.progress_since = position.copy(),now
+            elif now-self.progress_since>self.cfg['translation_stall_timeout']:
+                self.translation_stalls += 1
+                self.blocked.append((self.goal[:2],now))
+                self.state,self.cancel_next = 'CANCELING','EXPLORE'
+                self.cancel_action()
+                return
+        if (navigating and self.cfg.get('retire_stale_frontiers',False) and self.goal[3]=='frontier'
+                and now-getattr(self,'last_frontier_check',0.)>3.0):
+            self.last_frontier_check = now
+            from osp_project.core import mapping_gain
+            from scipy import ndimage
+            gain = mapping_gain(self.grid,self.goal[:2],ndimage.binary_dilation(self.grid.cells>=65))
+            if gain<self.cfg['frontier_min_gain']:
+                self.retired_frontiers += 1
+                self.state,self.cancel_next = 'CANCELING','EXPLORE'
+                self.cancel_action()
+                return
+        if navigating and (self.cfg['near_goal_recovery'] or stationary_timeout):
+            pose = self.robot_pose()
+            close = np.linalg.norm(np.asarray(self.goal[:2])-pose[:2]) <= .4
+            stationary = self.speed<.03 and self.angular_speed<.05
+            if self.cfg['near_goal_recovery'] and close and stationary:
+                if self.near_goal_since is None:
+                    self.near_goal_since = now
+                elif now-self.near_goal_since >= 2.:
+                    self.near_goal_recoveries += 1
+                    self.state,self.cancel_next = 'CANCELING','FACE_GOAL'
+                    self.cancel_action()
+                    return
+            else:
+                self.near_goal_since = None
+            if stationary_timeout and not close and stationary and self.stable_since is not None:
+                if now-max(self.action_started,self.stable_since) >= stationary_timeout:
+                    self.stationary_goal_cancellations += 1
+                    self.blocked.append((self.goal[:2],now))
+                    self.state,self.cancel_next = 'CANCELING','EXPLORE'
+                    self.cancel_action()
+                    return
+        # Fixed-duration evaluation can continue mapping after the last approach.
+        if (self.pending or self.goal_handle is not None) and now-self.action_started > self.action_timeout:
+            if self.pending:
+                self.finish('action_acceptance_timeout')
+                return
+            if self.state != 'CANCELING':
+                if self.goal is not None:
+                    self.blocked.append((self.goal[:2],now))
+                self.state,self.cancel_next = 'CANCELING','EXPLORE'
+                self.cancel_action()
+            elif now-self.action_started > self.action_timeout+5:
+                self.finish('action_cancel_timeout')
+            return
+        if self.state == 'CANCELING':
+            self.zero_velocity()
+            return
+        if self.state == 'OBSERVE':
+            if now >= self.observe_until:
+                if getattr(self,'rgb_active',None) is not None and self.approach_rgb_candidate(now):
+                    return
+                pose = self.robot_pose()
+                if pose is not None and self.stable_since is not None and now-self.stable_since >= .5:
+                    self.inspected.append(tuple(float(x) for x in pose))
+                    if self.goal is not None and self.goal[3]=='approach':
+                        # Reached-but-occluded views need small viewpoint changes;
+                        # navigation failures retain the wider collision block.
+                        self.approach_views.append((pose[:2].copy(),now))
+                    if not self.visited or np.linalg.norm(pose[:2]-self.visited[-1][0]) > .2:
+                        self.visited.append((pose[:2],now))
+                self.state = 'EXPLORE'
+            return
+        if self.state == 'PLANNING':
+            if self.plan_future.done():
+                goal,self.plan_diagnostic = self.plan_future.result()
+                self.route_tail = self.plan_diagnostic.get('route_tail',self.route_tail)
+                self.plan_future = None
+                self.state = 'EXPLORE'
+                if goal is not None:
+                    self.navigate(goal)
+                elif not self.visited or now-self.visited[-1][1] > 20:
+                    self.begin_spin()
+            return
+        if self.state != 'EXPLORE' or now-self.last_select < 2.0:
+            return
+        if self.plan_future is not None and not self.plan_future.done():
+            return
+        self.last_select = now
+        self.visited = [(p,t) for p,t in self.visited if now-t < self.cfg['visited_ttl']]
+        self.blocked = [(p,t) for p,t in self.blocked if now-t < self.cfg['blocked_ttl']]
+        self.approach_views = [(p,t) for p,t in self.approach_views if now-t < self.cfg['blocked_ttl']]
+        robot = self.robot_pose()
+        blocked = [p for p,_ in self.blocked]
+        grid = self.grid
+        if self.scan_free_polygon is not None:
+            polygon,stamp = self.scan_free_polygon
+            if now-stamp < .5:
+                grid = grid.observed_free(polygon)
+        self.state = 'PLANNING'
+        box_view_interval = self.cfg['box_view_interval'] if approached < self.cfg['target_count'] else 0
+        self.plan_future = self.planner.submit(plan_mission_goal,grid,robot,
+                                              self.cfg['clearance'],records,
+                                              [p for p,_ in self.visited],blocked,list(self.inspected),
+                                              self.cfg['mapping_weight'],self.cfg['mapping_gain_cap'],
+                                              self.cfg['local_goal_radius'],self.cfg['surface_standoff'],
+                                              self.cfg['camera_observation_range'],self.cfg['compact_surface_weight'],
+                                              self.cfg['viewpoint_routing'],self.cfg['route_commitment'],tuple(self.route_tail),
+                                              self.cfg['paired_box_views'],box_view_interval,
+                                              self.cfg['avoid_box_backtracking'],tuple(self.transit_views),
+                                              self.cfg['nearby_box_inspection'] and approached<self.cfg['target_count'],
+                                              self.cfg.get('frontier_first',False),
+                                              self.cfg.get('opportunistic_box_range',0.),self.cfg.get('frontier_min_gain',.5),
+                                              self.cfg.get('object_completion_range',0.),
+                                              self.cfg.get('confirmed_box_discount',1.),
+                                              tuple(p for p,_ in self.approach_views),
+                                              self.surface_observations.copy() if self.cfg.get('grounded_surface_coverage',False) else None,
+                                              self.cfg.get('complete_nearby_object',False),
+                                              self.cfg.get('global_object_revisit',False))
+
+    def mission_elapsed(self):
+        if self.started is None:
+            return 0.
+        if self.cfg.get('mission_time_source','steady')=='ros':
+            end = getattr(self,'ended_ros',None)
+            if end is None:
+                end = self.get_clock().now().nanoseconds*1e-9
+            return max(0.,end-self.started_ros)
+        return max(0.,(getattr(self,'ended',None) or time.monotonic())-self.started)
+
+    def publish_status(self):
+        elapsed = self.mission_elapsed()
+        wall_elapsed = 0.0 if self.started is None else (self.ended or time.monotonic())-self.started
+        data = dict(run_id=self.run_id,state=self.state,reason=self.reason,
+                    near_goal_recoveries=self.near_goal_recoveries,
+                    stationary_goal_cancellations=self.stationary_goal_cancellations,
+                    elapsed=elapsed,remaining=max(0,self.cfg['duration']-elapsed),
+                    elapsed_wall=wall_elapsed,time_source=self.cfg.get('mission_time_source','steady'),
+                    targets=self.registry.records(),
+                    goal=None if self.goal is None else dict(x=float(self.goal[0]),y=float(self.goal[1]),
+                        yaw=float(self.goal[2]),kind=self.goal[3]),
+                    observed_views=len(self.inspected),transit_views=len(self.transit_views),planning=self.plan_diagnostic,
+                    camera_observed_surfaces=len(self.surface_observations),
+                    camera_surface_observations=self.surface_observations.tolist(),
+                    rgb_approach_steps=getattr(self,'rgb_approaches',0),rgb_candidate=getattr(self,'rgb_active',None),
+                    rgb_candidate_activations=getattr(self,'rgb_candidate_activations',0),
+                    rgb_reacquisitions=getattr(self,'rgb_reacquisitions',0),
+                    rgb_end_reason=getattr(self,'rgb_end_reason',None),
+                    retired_frontiers=getattr(self,'retired_frontiers',0),
+                    translation_stalls=getattr(self,'translation_stalls',0),
+                    approach_view_samples=len(getattr(self,'approach_views',[])),
+                    readiness=self.health() if self.state == 'READY' else None,
+                    stop_confirmed=self.state == 'FINISHED')
+        self.status_pub.publish(String(data=json.dumps(data,allow_nan=False)))
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = Mission()
+    rclpy.spin(node)
+    node.destroy_node()
+    rclpy.shutdown()
