@@ -30,6 +30,7 @@ class Recorder(Node):
         self.grid,self.status = None,None
         self.last_save = 0.0
         self.saved_signature = None
+        self.last_plan_sequence = None
         latched = QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL,
                              reliability=ReliabilityPolicy.RELIABLE)
         self.markers = self.create_publisher(MarkerArray,'/osp/markers',latched)
@@ -62,6 +63,12 @@ class Recorder(Node):
             self.get_logger().info(f'Results: {self.directory}')
         previous_state = None if self.status is None else self.status['state']
         self.status = status
+        planning=status.get('planning',{})
+        sequence=planning.get('plan_sequence')
+        if sequence is not None and sequence!=self.last_plan_sequence:
+            with (self.directory/'planning.jsonl').open('a',encoding='utf-8') as stream:
+                stream.write(json.dumps(dict(elapsed=status['elapsed'],**planning))+'\n')
+            self.last_plan_sequence=sequence
         if previous_state != status['state']:
             with (self.directory/'events.jsonl').open('a',encoding='utf-8') as stream:
                 stream.write(json.dumps(status)+'\n')

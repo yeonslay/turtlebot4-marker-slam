@@ -871,3 +871,79 @@ def test_measured_target_approach_keeps_proven_ray_and_allows_nearby_view_retry(
     alternate=choose_goal(grid,robot,.3,target=target,seen_from=robot,view_blocked=[first[:2]])
     assert alternate is not None
     assert .3<np.linalg.norm(np.asarray(alternate[:2])-first[:2])<.65
+
+def test_overdue_face_gets_turn_without_any_completed_face():
+    from core import schedule_face_revisit
+    faces=np.array([[8.,0.,-1.,0.],[1.,0.,-1.,0.]])
+    covered=np.array([False,False]); available=np.array([True,True])
+    far=(.1,(6.,0.,0.,'inspect'),0.,1.,6.,np.array([True,False]))
+    near=(1.,(1.,0.,0.,'inspect'),0.,1.,1.,np.array([False,True]))
+    # The far face has been pending longer; the near face becomes eligible later.
+    _,state,_=schedule_face_revisit(faces,covered,[True,False],[far],far,None,0.,600.)
+    original=json.loads(json.dumps(state))
+    for now in (30.,60.,100.):
+        chosen,state,diag=schedule_face_revisit(faces,covered,available,[near,far],near,state,now,600.-now)
+    assert chosen is far and diag['selected_id']==0
+    assert original['faces'][0]['age']==0 # caller snapshots were not mutated
+    assert not covered.any()
+
+
+def test_face_evidence_not_goal_arrival_controls_completion_and_cooldown():
+    from core import schedule_face_revisit
+    faces=np.array([[2.,0.,-1.,0.]])
+    ranked=[(1.,(1.,0.,0.,'inspect'),0.,1.,1.,np.array([True]))]
+    _,state,_=schedule_face_revisit(faces,[False],[True],ranked,ranked[0],None,0.,600.,10.,1)
+    _,state,d=schedule_face_revisit(faces,[False],[True],ranked,ranked[0],state,11.,589.,10.,1)
+    assert d['selected_id']==0
+    _,state,d=schedule_face_revisit(faces,[False],[True],ranked,ranked[0],state,20.,580.,10.,1)
+    assert d['faces'][0]['reason']=='cooldown' and state['faces'][0]['age']==20.
+    _,state,d=schedule_face_revisit(faces,[True],[True],ranked,ranked[0],state,21.,579.,10.,1)
+    assert d['faces'][0]['reason']=='observed' and state['faces'][0]['age']==0.
+
+
+def test_face_wait_pauses_when_unavailable_and_does_not_age_backwards():
+    from core import schedule_face_revisit
+    face=np.array([[2.,0.,-1.,0.]])
+    _,state,_=schedule_face_revisit(face,[False],[True],[],None,None,0.,600.)
+    _,state,_=schedule_face_revisit(face,[False],[False],[],None,state,20.,580.)
+    _,state,_=schedule_face_revisit(face,[False],[True],[],None,state,60.,540.)
+    assert state['faces'][0]['age']==0.
+    _,state,_=schedule_face_revisit(face,[False],[True],[],None,state,70.,530.)
+    assert state['faces'][0]['age']==10.
+    _,state,_=schedule_face_revisit(face,[False],[True],[],None,state,69.,531.)
+    assert state['faces'][0]['age']==10.
+
+
+def test_face_matching_keeps_neighbours_and_opposite_normals_separate():
+    from core import schedule_face_revisit
+    faces=np.array([[2.,0.,-1.,0.],[2.,.3,-1.,0.],[2.,0.,1.,0.]])
+    _,state,_=schedule_face_revisit(faces,[False]*3,[True]*3,[],None,None,0.,600.)
+    shifted=faces.copy();shifted[:,:2]+=.02
+    _,state,_=schedule_face_revisit(shifted,[False]*3,[True]*3,[],None,state,20.,580.)
+    assert [t['id'] for t in state['faces']]==[0,1,2]
+    assert all(t['age']==20. for t in state['faces'])
+    new=np.array([[2.,0.,0.,1.]])
+    _,state,_=schedule_face_revisit(new,[False],[True],[],None,state,30.,570.)
+    assert state['faces'][0]['id']==3 and state['faces'][0]['age']==0.
+
+
+def test_overdue_face_respects_remaining_time_and_missing_safe_candidate():
+    from core import schedule_face_revisit
+    face=np.array([[2.,0.,-1.,0.]])
+    ranked=[(1.,(1.,0.,0.,'inspect'),0.,1.,5.,np.array([True]))]
+    _,state,_=schedule_face_revisit(face,[False],[True],ranked,ranked[0],None,0.,600.,10.,1)
+    _,state,d=schedule_face_revisit(face,[False],[True],ranked,ranked[0],state,20.,50.,10.,1)
+    assert d['selected_id'] is None and d['faces'][0]['reason']=='time_budget'
+    _,_,d=schedule_face_revisit(face,[False],[True],[],None,state,30.,500.,10.,1)
+    assert d['faces'][0]['reason']=='no_candidate_or_blocked'
+
+
+def test_overdue_attempts_are_bounded_and_yield_to_normal_goals():
+    from core import schedule_face_revisit
+    face=np.array([[2.,0.,-1.,0.]])
+    ranked=[(1.,(1.,0.,0.,'inspect'),0.,1.,1.,np.array([True]))]
+    _,s,_=schedule_face_revisit(face,[False],[True],ranked,ranked[0],None,0.,600.,10.,1)
+    for now in (11.,20.,51.,60.):
+        _,s,d=schedule_face_revisit(face,[False],[True],ranked,ranked[0],s,now,600.-now,10.,1)
+    assert s['faces'][0]['cooldown']==180. and s['faces'][0]['attempts']==0
+    assert d['selected_id'] is None

@@ -616,3 +616,18 @@ def test_edge_tracking_rejects_unknown_space_and_backward_bearing(mission,blocke
     node.navigate=lambda *a,**kw:pytest.fail('unsafe tracking motion')
     assert not node.approach_rgb_candidate(clock.now)
     assert node.rgb_end_reason==('no_safe_step' if blocked else 'bearing_behind_robot')
+
+def test_overdue_plan_revalidates_latest_map_before_motion(mission):
+    node,_=mission
+    node.state='PLANNING';node.route_tail=[]
+    node.plan_sequence=3;node.planning_revision=10;node.cfg['clearance']=.3
+    node.grid=Grid(np.full((40,40),100),.1,(-2.,-2.,0.))
+    updated=dict(faces=[],time=99.)
+    diagnostic=dict(_face_revisit_state=updated,selection_policy='overdue_face')
+    node.plan_future=SimpleNamespace(done=lambda:True,result=lambda:((1.,1.,0.,'inspect'),diagnostic))
+    node.navigate=lambda goal:node.events.append('unsafe_navigation')
+    node.tick()
+    assert node.face_revisit_state==updated
+    assert node.state=='EXPLORE' and 'unsafe_navigation' not in node.events
+    assert node.plan_diagnostic['rejection_reason']=='latest_map_unreachable'
+    assert '_face_revisit_state' not in node.plan_diagnostic

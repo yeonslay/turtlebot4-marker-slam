@@ -50,6 +50,7 @@ class Mission(Node):
                         record_transit_views=False,rgb_candidate_approach=False,frontier_first=False,
                         grounded_surface_coverage=False,rgb_reacquire_view=False,rgb_keep_view=False,rgb_edge_step=False,
                         complete_nearby_object=False,
+                        face_revisit_scheduler=False,face_revisit_age=90.,face_revisit_quota=3,
                         global_object_revisit=False,
                         opportunistic_box_range=0.,frontier_min_gain=.5,retire_stale_frontiers=False,
                         translation_stall_timeout=0.,
@@ -73,6 +74,10 @@ class Mission(Node):
             raise ValueError('mission_time_source must be steady or ros')
         if self.cfg['duration'] <= 0 or self.cfg['target_count'] < 1:
             raise ValueError('duration and target_count must be positive')
+        if self.cfg['face_revisit_age']<=0 or self.cfg['face_revisit_quota']<1:
+            raise ValueError('Face revisit age and quota must be positive')
+        if self.cfg['face_revisit_scheduler'] and not self.cfg['grounded_surface_coverage']:
+            raise ValueError('Face revisit requires grounded camera surface evidence')
         if self.cfg['box_view_interval'] < 0:
             raise ValueError('box_view_interval must be non-negative')
         if self.cfg['stationary_goal_timeout'] < 0:
@@ -107,6 +112,9 @@ class Mission(Node):
         self.inspected = []
         self.transit_views = []
         self.surface_observations = np.empty((0,4))
+        self.face_revisit_state = None
+        self.plan_sequence = 0
+        self.map_revision = 0
         self.coverage_frames = []
         self.last_coverage_stamp = -math.inf
         self.rgb_candidates = {}
@@ -151,6 +159,7 @@ class Mission(Node):
     def on_map(self,msg):
         if msg.header.frame_id == self.cfg['map_frame'] and msg.info.resolution > 0:
             self.grid = grid_from_msg(msg)
+            self.map_revision = getattr(self,'map_revision',0)+1
             self.last_map = time.monotonic()
 
     def stamp_fresh(self,stamp):
@@ -654,9 +663,21 @@ class Mission(Node):
         if self.state == 'PLANNING':
             if self.plan_future.done():
                 goal,self.plan_diagnostic = self.plan_future.result()
+                if '_face_revisit_state' in self.plan_diagnostic:
+                    self.face_revisit_state = self.plan_diagnostic.pop('_face_revisit_state')
+                    self.plan_diagnostic.update(plan_sequence=self.plan_sequence,
+                                                map_revision=self.planning_revision)
                 self.route_tail = self.plan_diagnostic.get('route_tail',self.route_tail)
                 self.plan_future = None
                 self.state = 'EXPLORE'
+                if goal is not None and self.plan_diagnostic.get('selection_policy')=='overdue_face':
+                    pose=self.robot_pose()
+                    safe,distances=self.grid.reachable(pose[:2],self.cfg['clearance']) if pose is not None else (None,None)
+                    r,c=self.grid.index(*goal[:2])
+                    if (pose is None or not self.grid.inside(r,c) or not safe[r,c]
+                            or not np.isfinite(distances[r,c])):
+                        self.plan_diagnostic['rejection_reason']='latest_map_unreachable'
+                        return
                 if goal is not None:
                     self.navigate(goal)
                 elif not self.visited or now-self.visited[-1][1] > 20:
@@ -678,6 +699,13 @@ class Mission(Node):
             if now-stamp < .5:
                 grid = grid.observed_free(polygon)
         self.state = 'PLANNING'
+        revisit = None
+        if self.cfg.get('face_revisit_scheduler',False):
+            elapsed=self.mission_elapsed()
+            revisit=dict(state=self.face_revisit_state,now=elapsed,remaining=self.cfg['duration']-elapsed,
+                         age=self.cfg['face_revisit_age'],quota=self.cfg['face_revisit_quota'])
+            self.plan_sequence+=1
+            self.planning_revision=self.map_revision
         box_view_interval = self.cfg['box_view_interval'] if approached < self.cfg['target_count'] else 0
         self.plan_future = self.planner.submit(plan_mission_goal,grid,robot,
                                               self.cfg['clearance'],records,
@@ -696,7 +724,7 @@ class Mission(Node):
                                               tuple(p for p,_ in self.approach_views),
                                               self.surface_observations.copy() if self.cfg.get('grounded_surface_coverage',False) else None,
                                               self.cfg.get('complete_nearby_object',False),
-                                              self.cfg.get('global_object_revisit',False))
+                                              self.cfg.get('global_object_revisit',False),revisit)
 
     def mission_elapsed(self):
         if self.started is None:

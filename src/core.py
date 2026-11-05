@@ -2,6 +2,7 @@
 from collections import deque
 from dataclasses import dataclass, field
 import math
+import copy
 
 import numpy as np
 from scipy import ndimage
@@ -631,13 +632,79 @@ def compact_box_groups(surfaces,boxes,allow_partial=False):
             yield selected
 
 
+def schedule_face_revisit(surfaces,covered,available,ranked,best,state,now,remaining,
+                          age_limit=90.,normal_quota=3):
+    """Give pending faces a bounded turn, without target IDs or simulator truth.
+
+    Eligibility is sampled at planning boundaries. Age accrues only when both
+    successive samples are eligible. State belongs to the caller, never a worker.
+    """
+    state = copy.deepcopy(state or dict(faces=[],next_id=0,normal_choices=0,time=now))
+    dt = max(0.,now-state['time'])
+    tracks = [t for t in state['faces'] if now-t['seen']<=90.]
+    used,matched = set(),[]
+    # Global shortest pairs give one-to-one associations; never merge neighbours.
+    pairs = sorted((float(np.linalg.norm(face[:2]-t['face'][:2])),i,j)
+        for i,face in enumerate(surfaces) for j,t in enumerate(tracks)
+        if np.linalg.norm(face[:2]-t['face'][:2])<.35 and np.dot(face[2:],t['face'][2:])>math.cos(math.radians(15)))
+    assignments = {}
+    for _,i,j in pairs:
+        if i not in assignments and j not in used:
+            assignments[i]=j;used.add(j)
+    previous_active = state.pop('active_id',None)
+    for i,face in enumerate(surfaces):
+        if i in assignments:
+            t = tracks[assignments[i]]
+        else:
+            t = dict(id=state['next_id'],age=0.,eligible=False,attempts=0,cooldown=0.,seen=now)
+            state['next_id']+=1
+        eligible = bool(available[i] and not covered[i])
+        if eligible and t['eligible'] and t['seen']==state['time']:
+            t['age']+=dt
+        if covered[i]:
+            t.update(age=0.,attempts=0)
+        if t['id']==previous_active and not covered[i]:
+            # Arriving without camera evidence is an incomplete attempt, not success.
+            t['cooldown']=now+(120. if t['attempts']>=2 else 30.)
+            if t['attempts']>=2:
+                t['attempts']=0
+        t.update(face=face.tolist(),seen=now,eligible=eligible)
+        matched.append(t)
+    stale = [t for j,t in enumerate(tracks) if j not in used]
+    for t in stale:
+        t['eligible']=False
+    state.update(faces=matched+stale,time=now)
+    rows,options = [],[]
+    for i,t in enumerate(matched):
+        candidates = [item for item in ranked if item[5][i]]
+        # Respect the existing action's conservative travel allowance, plus stop margin.
+        affordable = [item for item in candidates if 20.+item[4]/.10+10.<remaining]
+        reason = ('observed' if covered[i] else 'not_reachable' if not available[i] else
+                  'no_candidate_or_blocked' if not candidates else 'cooldown' if now<t['cooldown'] else
+                  'waiting_age' if t['age']<age_limit else 'time_budget' if not affordable else 'overdue')
+        rows.append(dict(id=t['id'],face=t['face'],age=round(t['age'],2),reason=reason,
+                         path_m=min((item[4] for item in candidates),default=None)))
+        if reason=='overdue':
+            choice=max(affordable,key=lambda item:item[0])
+            options.append((t['age'],choice[0],t,choice))
+    selected=None
+    if options and state['normal_choices']>=normal_quota:
+        _,_,track,best=max(options,key=lambda item:(item[0],item[1]))
+        selected=track['id'];track['attempts']+=1
+        state.update(active_id=selected,normal_choices=0)
+    elif best is not None:
+        state['normal_choices']=min(normal_quota,state['normal_choices']+1)
+    diagnostic=dict(selected_id=selected,overdue_count=len(options),normal_choices=state['normal_choices'],faces=rows)
+    return best,state,diagnostic
+
+
 def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
                       mapping_weight=.4,gain_cap=4.,local_radius=6.,standoff=1.5,max_range=2.2,
                       compact_weight=1.,viewpoint_routing=False,route_commitment=0,pending_route=(),
                       paired_box_views=False,box_view_interval=0,avoid_box_backtracking=False,transit_views=(),
                       nearby_box_inspection=False,frontier_first=False,opportunistic_box_range=0.,frontier_min_gain=.5,
                       object_completion_range=0.,confirmed_box_discount=1.,approach_views=(),observed_surfaces=None,
-                      complete_nearby_object=False,global_object_revisit=False):
+                      complete_nearby_object=False,global_object_revisit=False,face_revisit=None):
     visibility = visible_surfaces if observed_surfaces is None else visible_surface_patches
     reachability = grid.reachable(robot[:2],clearance)
     r,c = grid.index(*robot[:2])
@@ -836,11 +903,24 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
                 if route_commitment:
                     diagnostic['route_tail'] = [ranked[i][1] for i in route[1:route_commitment]]
             diagnostic.update(route_viewpoints=len(route),route_initial_cost=initial,route_cost=cost)
+        if face_revisit is not None:
+            best,state,details = schedule_face_revisit(surfaces,covered,available,ranked,best,
+                face_revisit['state'],face_revisit['now'],face_revisit['remaining'],
+                face_revisit.get('age',90.),face_revisit.get('quota',3))
+            diagnostic.update(_face_revisit_state=state,face_revisit=details)
+            if details['selected_id'] is not None:
+                diagnostic['selection_policy']='overdue_face'
+                diagnostic.pop('route_tail',None)
         count = (visibility(grid,surfaces,best[1][:3],max_range) & ~covered & available).sum()
         diagnostic.update(expected_unknown_area_m2=best[2],expected_new_surface_samples=int(count),
                           weighted_surface_reward=best[3],utility=best[0])
         diagnostic.update(goal_distance_m=best[4],local_candidates=len(local))
         return best[1],diagnostic
+    if face_revisit is not None:
+        _,state,details = schedule_face_revisit(surfaces,covered,available,[],None,
+            face_revisit['state'],face_revisit['now'],face_revisit['remaining'],
+            face_revisit.get('age',90.),face_revisit.get('quota',3))
+        diagnostic.update(_face_revisit_state=state,face_revisit=details)
     return None,diagnostic
 
 
