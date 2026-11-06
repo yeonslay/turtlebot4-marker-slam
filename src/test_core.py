@@ -947,3 +947,19 @@ def test_overdue_attempts_are_bounded_and_yield_to_normal_goals():
         _,s,d=schedule_face_revisit(face,[False],[True],ranked,ranked[0],s,now,600.-now,10.,1)
     assert s['faces'][0]['cooldown']==180. and s['faces'][0]['attempts']==0
     assert d['selected_id'] is None
+
+def test_cost_aware_revisit_avoids_long_low_utility_detours_but_preserves_aging():
+    from core import schedule_face_revisit
+    faces=np.array([[8.,0.,-1.,0.],[1.,0.,-1.,0.]])
+    far=(.2,(6.,0.,0.,'inspect'),0.,1.,6.,np.array([True,False]))
+    near=(1.,(1.,0.,0.,'inspect'),0.,1.,1.,np.array([False,True]))
+    _,state,_=schedule_face_revisit(faces,[False]*2,[True]*2,[far,near],near,None,0.,600.)
+    state['normal_choices']=3
+    state['faces'][0]['age']=150.;state['faces'][1]['age']=100.
+    chosen,_,_=schedule_face_revisit(faces,[False]*2,[True]*2,[far,near],near,state,1.,599.,cost_aware=True)
+    assert chosen is near
+    chosen,_,_=schedule_face_revisit(faces,[False]*2,[True]*2,[far,near],near,state,1.,599.,cost_aware=False)
+    assert chosen is far
+    state['faces'][0]['age']=550.
+    chosen,_,_=schedule_face_revisit(faces,[False]*2,[True]*2,[far,near],near,state,1.,599.,cost_aware=True)
+    assert chosen is far

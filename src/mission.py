@@ -51,6 +51,7 @@ class Mission(Node):
                         grounded_surface_coverage=False,rgb_reacquire_view=False,rgb_keep_view=False,rgb_edge_step=False,
                         complete_nearby_object=False,
                         face_revisit_scheduler=False,face_revisit_age=90.,face_revisit_quota=3,
+                        face_revisit_cost_aware=False,
                         global_object_revisit=False,
                         opportunistic_box_range=0.,frontier_min_gain=.5,retire_stale_frontiers=False,
                         translation_stall_timeout=0.,
@@ -703,7 +704,8 @@ class Mission(Node):
         if self.cfg.get('face_revisit_scheduler',False):
             elapsed=self.mission_elapsed()
             revisit=dict(state=self.face_revisit_state,now=elapsed,remaining=self.cfg['duration']-elapsed,
-                         age=self.cfg['face_revisit_age'],quota=self.cfg['face_revisit_quota'])
+                         age=self.cfg['face_revisit_age'],quota=self.cfg['face_revisit_quota'],
+                         cost_aware=self.cfg.get('face_revisit_cost_aware',False))
             self.plan_sequence+=1
             self.planning_revision=self.map_revision
         box_view_interval = self.cfg['box_view_interval'] if approached < self.cfg['target_count'] else 0

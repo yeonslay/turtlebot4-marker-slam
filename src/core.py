@@ -633,7 +633,7 @@ def compact_box_groups(surfaces,boxes,allow_partial=False):
 
 
 def schedule_face_revisit(surfaces,covered,available,ranked,best,state,now,remaining,
-                          age_limit=90.,normal_quota=3):
+                          age_limit=90.,normal_quota=3,cost_aware=False):
     """Give pending faces a bounded turn, without target IDs or simulator truth.
 
     Eligibility is sampled at planning boundaries. Age accrues only when both
@@ -686,7 +686,9 @@ def schedule_face_revisit(surfaces,covered,available,ranked,best,state,now,remai
                          path_m=min((item[4] for item in candidates),default=None)))
         if reason=='overdue':
             choice=max(affordable,key=lambda item:item[0])
-            options.append((t['age'],choice[0],t,choice))
+            priority=t['age']*max(0.,choice[0]) if cost_aware else t['age']
+            rows[-1]['priority']=priority
+            options.append((priority,choice[0],t,choice))
     selected=None
     if options and state['normal_choices']>=normal_quota:
         _,_,track,best=max(options,key=lambda item:(item[0],item[1]))
@@ -906,7 +908,7 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
         if face_revisit is not None:
             best,state,details = schedule_face_revisit(surfaces,covered,available,ranked,best,
                 face_revisit['state'],face_revisit['now'],face_revisit['remaining'],
-                face_revisit.get('age',90.),face_revisit.get('quota',3))
+                face_revisit.get('age',90.),face_revisit.get('quota',3),face_revisit.get('cost_aware',False))
             diagnostic.update(_face_revisit_state=state,face_revisit=details)
             if details['selected_id'] is not None:
                 diagnostic['selection_policy']='overdue_face'
@@ -919,7 +921,7 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
     if face_revisit is not None:
         _,state,details = schedule_face_revisit(surfaces,covered,available,[],None,
             face_revisit['state'],face_revisit['now'],face_revisit['remaining'],
-            face_revisit.get('age',90.),face_revisit.get('quota',3))
+            face_revisit.get('age',90.),face_revisit.get('quota',3),face_revisit.get('cost_aware',False))
         diagnostic.update(_face_revisit_state=state,face_revisit=details)
     return None,diagnostic
 
