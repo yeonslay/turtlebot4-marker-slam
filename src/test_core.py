@@ -1188,3 +1188,22 @@ def test_bounded_revisit_global_count_spacing_and_reserve_survive_face_reassocia
     state['bounded_count']=1;state['bounded_reserved']=85.;state['bounded_last']=0.
     chosen,_,_=schedule_face_revisit(faces,[False]*4,[True]*4,[candidate,base],base,state,510.,90.,180.,1,True,True,510.)
     assert chosen is base
+
+
+def test_bounded_revisit_does_not_revisit_identified_object_or_interrupt_pending_object():
+    from core import schedule_face_revisit
+    faces=np.array([[0.,0.,1.,0.],[4.,0.,1.,0.]])
+    old=(1.,(1.,0.,0.,'inspect'),0.,1.,2.,np.array([True,False]))
+    base=(1.5,(4.,1.,0.,'inspect'),0.,1.,1.,np.array([False,True]))
+    state=None
+    for now in (0.,60.,120.,180.,240.):
+        _,state,_=schedule_face_revisit(faces,[False]*2,[True]*2,[old,base],base,state,now,600.-now,180.,1,True,True,now)
+    chosen,_,diag=schedule_face_revisit(faces,[False]*2,[True]*2,[old,base],base,state,300.,300.,180.,1,True,True,300.,
+                                      revisit_allowed=np.array([False,True]))
+    assert chosen is base and diag['faces'][0]['reason']=='identified_object'
+    chosen,_,diag=schedule_face_revisit(faces,[False]*2,[True]*2,[old,base],base,state,300.,300.,180.,1,True,True,300.,
+                                      revisit_allowed=np.ones(2,dtype=bool),protect_baseline=True)
+    assert chosen is base and diag['gate']=='baseline_object_priority' and diag['override_count']==0
+    chosen,_,diag=schedule_face_revisit(faces,[False]*2,[True]*2,[old,base],base,state,300.,300.,180.,1,True,True,300.,
+                                      revisit_allowed=np.ones(2,dtype=bool),protect_baseline=False)
+    assert chosen is old and diag['override_count']==1

@@ -633,7 +633,8 @@ def compact_box_groups(surfaces,boxes,allow_partial=False):
 
 
 def schedule_face_revisit(surfaces,covered,available,ranked,best,state,now,remaining,
-                          age_limit=90.,normal_quota=3,cost_aware=False,bounded=False,progress_age=math.inf):
+                          age_limit=90.,normal_quota=3,cost_aware=False,bounded=False,progress_age=math.inf,
+                          revisit_allowed=None,protect_baseline=False):
     """Give pending faces a bounded turn, without target IDs or simulator truth.
 
     Eligibility is sampled at planning boundaries. Age accrues only when both
@@ -678,6 +679,7 @@ def schedule_face_revisit(surfaces,covered,available,ranked,best,state,now,remai
     gate=None
     if bounded:
         gate=('warmup' if now<300. else 'recent_marker_progress' if progress_age<90. else
+              'baseline_object_priority' if protect_baseline else
               'attempt_limit' if state.get('bounded_count',0)>=2 else
               'spacing' if now-state.get('bounded_last',-math.inf)<90. else None)
     rows,options = [],[]
@@ -694,7 +696,8 @@ def schedule_face_revisit(surfaces,covered,available,ranked,best,state,now,remai
                   'no_candidate_or_blocked' if not candidates else 'cooldown' if now<t['cooldown'] else
                   'waiting_age' if t['age']<age_limit else 'time_budget' if not affordable else 'overdue')
         if bounded and reason=='overdue':
-            reason=(gate or ('baseline_covers_face' if best is not None and best[5][i] else
+            reason=('identified_object' if revisit_allowed is not None and not revisit_allowed[i] else
+                    gate or ('baseline_covers_face' if best is not None and best[5][i] else
                     'detour_or_reserve_limit' if not bounded_candidates else 'overdue'))
         rows.append(dict(id=t['id'],face=t['face'],age=round(t['age'],2),reason=reason,
                          path_m=min((item[4] for item in candidates),default=None)))
@@ -1089,10 +1092,12 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
                     diagnostic['route_tail'] = [ranked[i][1] for i in route[1:route_commitment]]
             diagnostic.update(route_viewpoints=len(route),route_initial_cost=initial,route_cost=cost)
         if face_revisit is not None:
+            compact_pending=(np.any(box_groups,axis=0)&(novelty>=1.) if box_groups else np.zeros(len(surfaces),dtype=bool))
             best,state,details = schedule_face_revisit(surfaces,covered,available,ranked,best,
                 face_revisit['state'],face_revisit['now'],face_revisit['remaining'],
                 face_revisit.get('age',90.),face_revisit.get('quota',3),face_revisit.get('cost_aware',False),
-                face_revisit.get('bounded',False),face_revisit.get('progress_age',math.inf))
+                face_revisit.get('bounded',False),face_revisit.get('progress_age',math.inf),
+                novelty>=1.,bool(np.any(best[5]&compact_pending)))
             diagnostic.update(_face_revisit_state=state,face_revisit=details)
             if details['selected_id'] is not None:
                 diagnostic['selection_policy']='overdue_face'
