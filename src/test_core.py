@@ -1133,3 +1133,58 @@ def test_region_face_budget_allows_untried_fourth_side_but_blocks_repeated_side(
     selected,_,_=plan_region_sweep(faces,groups,[repeated],state,151.,449.,
                                   priority_surfaces=priority,face_budget=True)
     assert selected is repeated # failed observations remain retryable after cooldown
+
+
+def test_bounded_revisit_preserves_r14_during_warmup_and_recent_marker_progress():
+    from core import schedule_face_revisit
+    faces=np.array([[0.,0.,1.,0.],[4.,0.,1.,0.]])
+    old=(1.,(1.,0.,0.,'inspect'),0.,1.,2.,np.array([True,False]))
+    base=(1.5,(4.,1.,0.,'inspect'),0.,1.,1.,np.array([False,True]))
+    _,state,_=schedule_face_revisit(faces,[False]*2,[True]*2,[old,base],base,None,0.,600.,180.,1,True,True,0.)
+    for now in (60.,120.,180.,240.):
+        _,state,_=schedule_face_revisit(faces,[False]*2,[True]*2,[old,base],base,state,now,600.-now,180.,1,True,True,now)
+    for now,progress,gate in [(299.,299.,'warmup'),(300.,89.,'recent_marker_progress')]:
+        selected,state,diag=schedule_face_revisit(faces,[False]*2,[True]*2,[old,base],base,state,now,600.-now,180.,1,True,True,progress)
+        assert selected is base and diag['gate']==gate and diag['override_count']==0
+    selected,_,diag=schedule_face_revisit(faces,[False]*2,[True]*2,[old,base],base,state,301.,299.,180.,1,True,True,90.)
+    assert selected is old and diag['override_count']==1
+    assert diag['baseline_goal']==list(base[1]) and diag['reserved_seconds']==50.
+
+
+def test_bounded_revisit_rejects_long_detour_and_low_utility_without_replacing_r14():
+    from core import schedule_face_revisit
+    faces=np.array([[0.,0.,1.,0.],[4.,0.,1.,0.]])
+    base=(2.,(4.,1.,0.,'inspect'),0.,1.,1.,np.array([False,True]))
+    _,state,_=schedule_face_revisit(faces,[False]*2,[True]*2,[base],base,None,0.,600.,180.,1,True,True,0.)
+    for now in (60.,120.,180.,240.):
+        _,state,_=schedule_face_revisit(faces,[False]*2,[True]*2,[base],base,state,now,600.-now,180.,1,True,True,now)
+    for utility,path in [(2.,5.),(2.,3.),(.5,1.)]:
+        candidate=(utility,(1.,0.,0.,'inspect'),0.,1.,path,np.array([True,False]))
+        chosen,_,diag=schedule_face_revisit(faces,[False]*2,[True]*2,[candidate,base],base,state,300.,300.,180.,1,True,True,300.)
+        assert chosen is base and diag['override_count']==0
+        assert any(f['reason']=='detour_or_reserve_limit' for f in diag['faces'])
+
+
+def test_bounded_revisit_global_count_spacing_and_reserve_survive_face_reassociation():
+    from core import schedule_face_revisit
+    faces=np.array([[0.,0.,1.,0.],[2.,0.,1.,0.],[4.,0.,1.,0.],[6.,0.,1.,0.]])
+    base=(1.,(6.,1.,0.,'inspect'),0.,1.,1.,np.arange(4)==3)
+    _,state,_=schedule_face_revisit(faces,[False]*4,[True]*4,[base],base,None,0.,600.,180.,1,True,True,0.)
+    for now in (60.,120.,180.,240.):
+        _,state,_=schedule_face_revisit(faces,[False]*4,[True]*4,[base],base,state,now,600.-now,180.,1,True,True,now)
+    for i,now in enumerate([300.,400.,500.]):
+        if i:
+            _,state,_=schedule_face_revisit(faces,[False]*4,[True]*4,[base],base,state,now-50.,650.-now,180.,1,True,True,now-50.)
+        state['normal_choices']=1
+        candidate=(1.,(float(i),1.,0.,'inspect'),0.,1.,1.,np.arange(4)==i)
+        chosen,state,diag=schedule_face_revisit(faces+i*.01,[False]*4,[True]*4,[candidate,base],base,state,now,600.-now,180.,1,True,True,now)
+        assert chosen is (candidate if i<2 else base)
+        assert diag['override_count']==min(i+1,2)
+        if i==0:
+            _,_,blocked=schedule_face_revisit(faces,[False]*4,[True]*4,[candidate,base],base,state,310.,290.,180.,1,True,True,310.)
+            assert blocked['gate']=='spacing'
+        if i==1: assert diag['reserved_seconds']==80.
+    # Previously reserved time is charged even if the face tracker was lost.
+    state['bounded_count']=1;state['bounded_reserved']=85.;state['bounded_last']=0.
+    chosen,_,_=schedule_face_revisit(faces,[False]*4,[True]*4,[candidate,base],base,state,510.,90.,180.,1,True,True,510.)
+    assert chosen is base

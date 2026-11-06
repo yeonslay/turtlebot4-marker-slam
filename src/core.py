@@ -633,12 +633,13 @@ def compact_box_groups(surfaces,boxes,allow_partial=False):
 
 
 def schedule_face_revisit(surfaces,covered,available,ranked,best,state,now,remaining,
-                          age_limit=90.,normal_quota=3,cost_aware=False):
+                          age_limit=90.,normal_quota=3,cost_aware=False,bounded=False,progress_age=math.inf):
     """Give pending faces a bounded turn, without target IDs or simulator truth.
 
     Eligibility is sampled at planning boundaries. Age accrues only when both
     successive samples are eligible. State belongs to the caller, never a worker.
     """
+    baseline=best
     state = copy.deepcopy(state or dict(faces=[],next_id=0,normal_choices=0,time=now))
     dt = max(0.,now-state['time'])
     tracks = [t for t in state['faces'] if now-t['seen']<=90.]
@@ -674,18 +675,31 @@ def schedule_face_revisit(surfaces,covered,available,ranked,best,state,now,remai
     for t in stale:
         t['eligible']=False
     state.update(faces=matched+stale,time=now)
+    gate=None
+    if bounded:
+        gate=('warmup' if now<300. else 'recent_marker_progress' if progress_age<90. else
+              'attempt_limit' if state.get('bounded_count',0)>=2 else
+              'spacing' if now-state.get('bounded_last',-math.inf)<90. else None)
     rows,options = [],[]
     for i,t in enumerate(matched):
         candidates = [item for item in ranked if item[5][i]]
         # Respect the existing action's conservative travel allowance, plus stop margin.
         affordable = [item for item in candidates if 20.+item[4]/.10+10.<remaining]
+        bounded_candidates=affordable
+        if bounded:
+            bounded_candidates=[item for item in affordable if best is not None and item[4]<=4.5 and
+                item[4]<=best[4]+1.5 and item[0]>=.6*best[0] and
+                state.get('bounded_reserved',0.)+30.+item[4]/.10<=90.]
         reason = ('observed' if covered[i] else 'not_reachable' if not available[i] else
                   'no_candidate_or_blocked' if not candidates else 'cooldown' if now<t['cooldown'] else
                   'waiting_age' if t['age']<age_limit else 'time_budget' if not affordable else 'overdue')
+        if bounded and reason=='overdue':
+            reason=(gate or ('baseline_covers_face' if best is not None and best[5][i] else
+                    'detour_or_reserve_limit' if not bounded_candidates else 'overdue'))
         rows.append(dict(id=t['id'],face=t['face'],age=round(t['age'],2),reason=reason,
                          path_m=min((item[4] for item in candidates),default=None)))
         if reason=='overdue':
-            choice=max(affordable,key=lambda item:item[0])
+            choice=max(bounded_candidates,key=lambda item:item[0])
             priority=t['age']*max(0.,choice[0]) if cost_aware else t['age']
             rows[-1]['priority']=priority
             options.append((priority,choice[0],t,choice))
@@ -694,9 +708,16 @@ def schedule_face_revisit(surfaces,covered,available,ranked,best,state,now,remai
         _,_,track,best=max(options,key=lambda item:(item[0],item[1]))
         selected=track['id'];track['attempts']+=1
         state.update(active_id=selected,normal_choices=0)
+        if bounded:
+            state.update(bounded_count=state.get('bounded_count',0)+1,bounded_last=now,
+                         bounded_reserved=state.get('bounded_reserved',0.)+30.+best[4]/.10)
     elif best is not None:
         state['normal_choices']=min(normal_quota,state['normal_choices']+1)
     diagnostic=dict(selected_id=selected,overdue_count=len(options),normal_choices=state['normal_choices'],faces=rows)
+    if bounded:
+        diagnostic.update(bounded=True,gate=gate,progress_age=progress_age,
+                          baseline_goal=list(baseline[1]) if baseline is not None else None,
+                          override_count=state.get('bounded_count',0),reserved_seconds=state.get('bounded_reserved',0.))
     return best,state,diagnostic
 
 
@@ -1070,7 +1091,8 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
         if face_revisit is not None:
             best,state,details = schedule_face_revisit(surfaces,covered,available,ranked,best,
                 face_revisit['state'],face_revisit['now'],face_revisit['remaining'],
-                face_revisit.get('age',90.),face_revisit.get('quota',3),face_revisit.get('cost_aware',False))
+                face_revisit.get('age',90.),face_revisit.get('quota',3),face_revisit.get('cost_aware',False),
+                face_revisit.get('bounded',False),face_revisit.get('progress_age',math.inf))
             diagnostic.update(_face_revisit_state=state,face_revisit=details)
             if details['selected_id'] is not None:
                 diagnostic['selection_policy']='overdue_face'
@@ -1090,7 +1112,8 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
     if face_revisit is not None:
         _,state,details = schedule_face_revisit(surfaces,covered,available,[],None,
             face_revisit['state'],face_revisit['now'],face_revisit['remaining'],
-            face_revisit.get('age',90.),face_revisit.get('quota',3),face_revisit.get('cost_aware',False))
+            face_revisit.get('age',90.),face_revisit.get('quota',3),face_revisit.get('cost_aware',False),
+            face_revisit.get('bounded',False),face_revisit.get('progress_age',math.inf))
         diagnostic.update(_face_revisit_state=state,face_revisit=details)
     if object_commitment is not None:
         diagnostic['_object_commitment_state']={}

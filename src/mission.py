@@ -51,7 +51,7 @@ class Mission(Node):
                         grounded_surface_coverage=False,rgb_reacquire_view=False,rgb_keep_view=False,rgb_edge_step=False,
                         complete_nearby_object=False,
                         face_revisit_scheduler=False,face_revisit_age=90.,face_revisit_quota=3,
-                        face_revisit_cost_aware=False,
+                        face_revisit_cost_aware=False,face_revisit_bounded=False,
                         object_face_commitment=False,
                         region_sweep=False,region_size=4.,region_object_priority=False,region_refresh_faces=False,region_face_budget=False,
                         global_object_revisit=False,
@@ -122,6 +122,8 @@ class Mission(Node):
         self.transit_views = []
         self.surface_observations = np.empty((0,4))
         self.face_revisit_state = None
+        self.face_revisit_progress_score = 0
+        self.face_revisit_progress_time = 0.
         self.object_commitment_state = None
         self.region_sweep_state = None
         self.plan_sequence = 0
@@ -729,9 +731,14 @@ class Mission(Node):
             commitment=dict(state=self.object_commitment_state,now=elapsed,remaining=self.cfg['duration']-elapsed)
         if self.cfg.get('face_revisit_scheduler',False):
             elapsed=self.mission_elapsed()
+            score=sum(int(r['confirmed'])+int(r['confirmed'] and r['approached']) for r in records)
+            if score!=self.face_revisit_progress_score:
+                self.face_revisit_progress_score=score
+                self.face_revisit_progress_time=elapsed
             revisit=dict(state=self.face_revisit_state,now=elapsed,remaining=self.cfg['duration']-elapsed,
                          age=self.cfg['face_revisit_age'],quota=self.cfg['face_revisit_quota'],
-                         cost_aware=self.cfg.get('face_revisit_cost_aware',False))
+                         cost_aware=self.cfg.get('face_revisit_cost_aware',False),
+                         bounded=self.cfg['face_revisit_bounded'],progress_age=elapsed-self.face_revisit_progress_time)
         if revisit is not None or commitment is not None or sweep is not None:
             self.plan_sequence+=1
             self.planning_revision=self.map_revision
