@@ -740,7 +740,7 @@ def continue_object_faces(surfaces,groups,covered,available,ranked,best,state,no
     return best,{},dict(active=False,reason='no_object_commitment')
 
 
-def plan_region_sweep(surfaces,groups,ranked,state,now,remaining,region_size=4.):
+def plan_region_sweep(surfaces,groups,ranked,state,now,remaining,region_size=4.,priority_surfaces=None):
     """Tour sensor-derived observation regions before returning to serviced ones.
 
     A service attempt is NOT camera evidence. Persistent object/view cooldowns
@@ -798,12 +798,16 @@ def plan_region_sweep(surfaces,groups,ranked,state,now,remaining,region_size=4.)
                                          state['regions'][k]['last']))
         state.update(active=active,entered=now,steps=0)
         state['regions'][active]['visits']+=1
-    chosen,object_id=max(options[active],key=lambda pair:pair[0][0])
+    local=options[active]
+    priority=([pair for pair in local if np.any(pair[0][5]&priority_surfaces)]
+              if priority_surfaces is not None else [])
+    chosen,object_id=max(priority or local,key=lambda pair:pair[0][0])
     state['steps']+=1;state['regions'][active]['last']=now
     state['views'].append(dict(pose=list(chosen[1][:3]),time=now))
     if object_id is not None:
         state['objects'][object_id]['attempts'].append(now)
     diagnostic.update(active_region=active,region_steps=state['steps'],kept_region=keep,
+                      object_priority=bool(priority),
                       object_id=object_id,object_attempts=len(state['objects'][object_id]['attempts']) if object_id is not None else 0)
     return chosen,state,diagnostic
 
@@ -922,8 +926,10 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
         ranked.append((utility,goal,gain,visual,distance,visible))
     if ranked:
         if region_sweep is not None:
+            priority=(np.any(box_groups,axis=0)&(novelty>=1.) if box_groups and
+                      region_sweep.get('object_priority',False) else None)
             chosen,state,details=plan_region_sweep(surfaces,box_groups,ranked,region_sweep['state'],
-                region_sweep['now'],region_sweep['remaining'],region_sweep.get('size',4.))
+                region_sweep['now'],region_sweep['remaining'],region_sweep.get('size',4.),priority)
             diagnostic.update(_region_sweep_state=state,region_sweep=details,selection_policy='region_sweep')
             if chosen is None:
                 return None,diagnostic

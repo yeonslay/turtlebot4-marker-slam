@@ -1070,3 +1070,20 @@ def test_region_sweep_limits_stay_and_respects_time_budget():
     assert chosen is far
     chosen,_,d=plan_region_sweep(faces,[],[far],None,580.,20.)
     assert chosen is None and d['rejected']['time_budget']==1
+
+
+def test_region_object_priority_stays_inside_selected_region_and_preserves_quota():
+    from core import plan_region_sweep
+    faces=np.array([[1.,1.,1.,0.],[2.,1.,0.,1.],[9.,1.,1.,0.]])
+    wall=(10.,(1.,2.,0.,'inspect'),0.,10.,1.,np.array([True,False,False]))
+    box=(.1,(2.,2.,0.,'inspect'),0.,1.,2.,np.array([False,True,False]))
+    far=(100.,(8.,2.,0.,'inspect'),0.,1.,8.,np.array([False,False,True]))
+    priority=np.array([False,True,True])
+    selected,state,diag=plan_region_sweep(faces,[],[wall,box,far],None,0.,600.,priority_surfaces=priority)
+    assert selected is box and diag['object_priority'] and diag['active_region']=='0,0'
+    selected,state,diag=plan_region_sweep(faces,[],[wall,box,far],state,5.,595.,priority_surfaces=priority)
+    assert selected is wall and not diag['object_priority'] # repeated box view is still blocked
+    selected,_,diag=plan_region_sweep(faces,[],[wall,box,far],state,10.,590.,priority_surfaces=priority)
+    assert selected is far and diag['active_region']=='2,0'
+    selected,_,diag=plan_region_sweep(faces,[],[wall,box],None,0.,600.,priority_surfaces=np.zeros(3,dtype=bool))
+    assert selected is wall and not diag['object_priority'] # confirmed objects do not get priority
