@@ -1087,3 +1087,30 @@ def test_region_object_priority_stays_inside_selected_region_and_preserves_quota
     assert selected is far and diag['active_region']=='2,0'
     selected,_,diag=plan_region_sweep(faces,[],[wall,box],None,0.,600.,priority_surfaces=np.zeros(3,dtype=bool))
     assert selected is wall and not diag['object_priority'] # confirmed objects do not get priority
+
+
+def test_region_refresh_new_reachable_side_but_not_existing_side_or_map_jitter():
+    from core import plan_region_sweep
+    faces=np.array([[1.,1.,1.,0.],[1.,2.,0.,1.],[9.,1.,1.,0.]])
+    groups=[np.array([True,True,False])];priority=np.array([True,True,False])
+    first=(1.,(2.,1.,0.,'inspect'),0.,1.,1.,np.array([True,False,False]))
+    new=(1.,(1.,3.,1.,'inspect'),0.,1.,2.,np.array([False,True,False]))
+    far=(5.,(8.,1.,0.,'inspect'),0.,1.,4.,np.array([False,False,True]))
+    _,state,_=plan_region_sweep(faces,groups,[first],None,0.,600.,priority_surfaces=priority,refresh_faces=True)
+    state['regions']['0,0']['visits']=3;state['active']='elsewhere'
+    chosen,state,diag=plan_region_sweep(faces,groups,[new,far],state,40.,560.,priority_surfaces=priority,refresh_faces=True)
+    assert chosen is new and diag['refreshed_regions']==['0,0']
+    assert state['regions']['0,0']['visits']==1
+    state['active']='elsewhere'
+    jittered=faces.copy();jittered[:,:2]+=.02
+    chosen,_,diag=plan_region_sweep(jittered,groups,[new,far],state,150.,450.,priority_surfaces=priority,refresh_faces=True)
+    assert chosen is far and not diag['refreshed_regions']
+
+
+def test_region_refresh_does_not_reactivate_confirmed_object():
+    from core import plan_region_sweep
+    faces=np.array([[1.,1.,1.,0.],[1.,2.,0.,1.]])
+    goal=(1.,(2.,1.,0.,'inspect'),0.,1.,1.,np.array([True,False]))
+    _,_,diag=plan_region_sweep(faces,[np.ones(2,dtype=bool)],[goal],None,0.,600.,
+                             priority_surfaces=np.zeros(2,dtype=bool),refresh_faces=True)
+    assert not diag['refreshed_regions']

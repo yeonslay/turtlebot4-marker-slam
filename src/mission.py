@@ -53,7 +53,7 @@ class Mission(Node):
                         face_revisit_scheduler=False,face_revisit_age=90.,face_revisit_quota=3,
                         face_revisit_cost_aware=False,
                         object_face_commitment=False,
-                        region_sweep=False,region_size=4.,region_object_priority=False,
+                        region_sweep=False,region_size=4.,region_object_priority=False,region_refresh_faces=False,
                         global_object_revisit=False,
                         opportunistic_box_range=0.,frontier_min_gain=.5,retire_stale_frontiers=False,
                         translation_stall_timeout=0.,
@@ -722,7 +722,8 @@ class Mission(Node):
         if self.cfg.get('region_sweep',False):
             elapsed=self.mission_elapsed()
             sweep=dict(state=self.region_sweep_state,now=elapsed,remaining=self.cfg['duration']-elapsed,
-                       size=self.cfg['region_size'],object_priority=self.cfg['region_object_priority'])
+                       size=self.cfg['region_size'],object_priority=self.cfg['region_object_priority'],
+                       refresh_faces=self.cfg['region_refresh_faces'])
         if self.cfg.get('object_face_commitment',False):
             elapsed=self.mission_elapsed()
             commitment=dict(state=self.object_commitment_state,now=elapsed,remaining=self.cfg['duration']-elapsed)

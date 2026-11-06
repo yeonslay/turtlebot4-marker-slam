@@ -740,7 +740,7 @@ def continue_object_faces(surfaces,groups,covered,available,ranked,best,state,no
     return best,{},dict(active=False,reason='no_object_commitment')
 
 
-def plan_region_sweep(surfaces,groups,ranked,state,now,remaining,region_size=4.,priority_surfaces=None):
+def plan_region_sweep(surfaces,groups,ranked,state,now,remaining,region_size=4.,priority_surfaces=None,refresh_faces=False):
     """Tour sensor-derived observation regions before returning to serviced ones.
 
     A service attempt is NOT camera evidence. Persistent object/view cooldowns
@@ -786,6 +786,30 @@ def plan_region_sweep(surfaces,groups,ranked,state,now,remaining,region_size=4.,
     diagnostic=dict(regions=[],rejected=rejected,active_region=None)
     if not options:
         return None,state,dict(diagnostic,reason='no_eligible_region')
+    refreshed=set()
+    if refresh_faces and priority_surfaces is not None:
+        # A previously serviced region can gain a newly reachable object side as
+        # SLAM expands. Match normals per persistent object, not noisy samples,
+        # so unchanged uncovered faces do not reset the tour at every plan.
+        object_groups={j:group for group,j in group_objects}
+        additions={}
+        for key,items in options.items():
+            for item,j in items:
+                if j is None:
+                    continue
+                normals=state['objects'][j].setdefault('available_normals',[])
+                for normal in surfaces[item[5]&object_groups[j]&priority_surfaces,2:]:
+                    if not any(float(normal@np.asarray(old))>.9 for old in normals):
+                        pending=additions.setdefault(j,[])
+                        if not any(float(normal@np.asarray(old))>.9 for old in pending):
+                            pending.append(normal.tolist())
+                        refreshed.add(key)
+        for j,normals in additions.items():
+            state['objects'][j]['available_normals'].extend(normals)
+        for key in refreshed:
+            if key in state['regions']:
+                state['regions'][key]['visits']=0
+    diagnostic['refreshed_regions']=sorted(refreshed)
     for key,items in options.items():
         record=state['regions'].setdefault(key,dict(visits=0,last=-1.))
         diagnostic['regions'].append(dict(key=key,visits=record['visits'],candidates=len(items),
@@ -929,7 +953,8 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
             priority=(np.any(box_groups,axis=0)&(novelty>=1.) if box_groups and
                       region_sweep.get('object_priority',False) else None)
             chosen,state,details=plan_region_sweep(surfaces,box_groups,ranked,region_sweep['state'],
-                region_sweep['now'],region_sweep['remaining'],region_sweep.get('size',4.),priority)
+                region_sweep['now'],region_sweep['remaining'],region_sweep.get('size',4.),priority,
+                region_sweep.get('refresh_faces',False))
             diagnostic.update(_region_sweep_state=state,region_sweep=details,selection_policy='region_sweep')
             if chosen is None:
                 return None,diagnostic
