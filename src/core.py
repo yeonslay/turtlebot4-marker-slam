@@ -740,7 +740,7 @@ def continue_object_faces(surfaces,groups,covered,available,ranked,best,state,no
     return best,{},dict(active=False,reason='no_object_commitment')
 
 
-def plan_region_sweep(surfaces,groups,ranked,state,now,remaining,region_size=4.,priority_surfaces=None,refresh_faces=False):
+def plan_region_sweep(surfaces,groups,ranked,state,now,remaining,region_size=4.,priority_surfaces=None,refresh_faces=False,face_budget=False):
     """Tour sensor-derived observation regions before returning to serviced ones.
 
     A service attempt is NOT camera evidence. Persistent object/view cooldowns
@@ -750,6 +750,8 @@ def plan_region_sweep(surfaces,groups,ranked,state,now,remaining,region_size=4.,
     state['views']=[v for v in state['views'] if now-v['time']<90.]
     for obj in state['objects']:
         obj['attempts']=[t for t in obj['attempts'] if now-t<120.]
+        if face_budget:
+            obj['face_attempts']=[f for f in obj.get('face_attempts',[]) if now-f['time']<120.]
     group_objects=[]
     used=set()
     for group in groups or []:
@@ -764,6 +766,13 @@ def plan_region_sweep(surfaces,groups,ranked,state,now,remaining,region_size=4.,
         else:
             state['objects'][j]['center']=center.tolist()
         used.add(j);group_objects.append((group,j))
+    object_groups={j:group for group,j in group_objects}
+    def new_side(item,j):
+        if not face_budget or priority_surfaces is None:
+            return False
+        normals=surfaces[item[5]&object_groups[j]&priority_surfaces,2:]
+        return any(not any(float(n@np.asarray(f['normal']))>.9 for f in state['objects'][j].get('face_attempts',[]))
+                   for n in normals)
     options={}; rejected={'view_cooldown':0,'object_cooldown':0,'time_budget':0}
     for item in ranked:
         goal=item[1]
@@ -778,7 +787,7 @@ def plan_region_sweep(surfaces,groups,ranked,state,now,remaining,region_size=4.,
                 if len(visible) else np.asarray(goal[:2]))
         objects=[j for group,j in group_objects if np.any(item[5]&group)]
         object_id=min(objects,key=lambda j:np.linalg.norm(np.asarray(state['objects'][j]['center'])-target)) if objects else None
-        if object_id is not None and len(state['objects'][object_id]['attempts'])>=3:
+        if object_id is not None and len(state['objects'][object_id]['attempts'])>=3 and not new_side(item,object_id):
             rejected['object_cooldown']+=1;continue
         cell=np.floor(target/region_size).astype(int)
         key=f'{cell[0]},{cell[1]}'
@@ -791,7 +800,6 @@ def plan_region_sweep(surfaces,groups,ranked,state,now,remaining,region_size=4.,
         # A previously serviced region can gain a newly reachable object side as
         # SLAM expands. Match normals per persistent object, not noisy samples,
         # so unchanged uncovered faces do not reset the tour at every plan.
-        object_groups={j:group for group,j in group_objects}
         additions={}
         for key,items in options.items():
             for item,j in items:
@@ -826,12 +834,18 @@ def plan_region_sweep(surfaces,groups,ranked,state,now,remaining,region_size=4.,
     priority=([pair for pair in local if np.any(pair[0][5]&priority_surfaces)]
               if priority_surfaces is not None else [])
     chosen,object_id=max(priority or local,key=lambda pair:pair[0][0])
+    face_budget_override=bool(object_id is not None and len(state['objects'][object_id]['attempts'])>=3 and new_side(chosen,object_id))
     state['steps']+=1;state['regions'][active]['last']=now
     state['views'].append(dict(pose=list(chosen[1][:3]),time=now))
     if object_id is not None:
+        if face_budget:
+            ledger=state['objects'][object_id].setdefault('face_attempts',[])
+            for normal in surfaces[chosen[5]&object_groups[object_id],2:]:
+                ledger.append(dict(normal=normal.tolist(),time=now))
         state['objects'][object_id]['attempts'].append(now)
     diagnostic.update(active_region=active,region_steps=state['steps'],kept_region=keep,
                       object_priority=bool(priority),
+                      face_budget_override=face_budget_override,
                       object_id=object_id,object_attempts=len(state['objects'][object_id]['attempts']) if object_id is not None else 0)
     return chosen,state,diagnostic
 
@@ -954,7 +968,7 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
                       region_sweep.get('object_priority',False) else None)
             chosen,state,details=plan_region_sweep(surfaces,box_groups,ranked,region_sweep['state'],
                 region_sweep['now'],region_sweep['remaining'],region_sweep.get('size',4.),priority,
-                region_sweep.get('refresh_faces',False))
+                region_sweep.get('refresh_faces',False),region_sweep.get('face_budget',False))
             diagnostic.update(_region_sweep_state=state,region_sweep=details,selection_policy='region_sweep')
             if chosen is None:
                 return None,diagnostic

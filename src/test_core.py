@@ -1114,3 +1114,22 @@ def test_region_refresh_does_not_reactivate_confirmed_object():
     _,_,diag=plan_region_sweep(faces,[np.ones(2,dtype=bool)],[goal],None,0.,600.,
                              priority_surfaces=np.zeros(2,dtype=bool),refresh_faces=True)
     assert not diag['refreshed_regions']
+
+
+def test_region_face_budget_allows_untried_fourth_side_but_blocks_repeated_side():
+    from core import plan_region_sweep
+    faces=np.array([[1.,0.,1.,0.],[0.,1.,0.,1.],[-1.,0.,-1.,0.],[0.,-1.,0.,-1.]])
+    groups=[np.ones(4,dtype=bool)];priority=np.ones(4,dtype=bool);state=None
+    for i in range(4):
+        item=(1.,(float(i*2),3.,float(i),'inspect'),0.,1.,1.,np.arange(4)==i)
+        selected,state,diag=plan_region_sweep(faces,groups,[item],state,i*10.,600.-i*10.,
+                                         priority_surfaces=priority,face_budget=True)
+        assert selected is item
+        assert diag['face_budget_override']==(i==3)
+    repeated=(1.,(10.,3.,0.,'inspect'),0.,1.,1.,np.array([True,False,False,False]))
+    selected,_,diag=plan_region_sweep(faces,groups,[repeated],state,40.,560.,
+                                    priority_surfaces=priority,face_budget=True)
+    assert selected is None and diag['rejected']['object_cooldown']==1
+    selected,_,_=plan_region_sweep(faces,groups,[repeated],state,151.,449.,
+                                  priority_surfaces=priority,face_budget=True)
+    assert selected is repeated # failed observations remain retryable after cooldown
