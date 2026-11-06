@@ -53,6 +53,7 @@ class Mission(Node):
                         face_revisit_scheduler=False,face_revisit_age=90.,face_revisit_quota=3,
                         face_revisit_cost_aware=False,
                         object_face_commitment=False,
+                        region_sweep=False,region_size=4.,
                         global_object_revisit=False,
                         opportunistic_box_range=0.,frontier_min_gain=.5,retire_stale_frontiers=False,
                         translation_stall_timeout=0.,
@@ -78,10 +79,14 @@ class Mission(Node):
             raise ValueError('duration and target_count must be positive')
         if self.cfg['face_revisit_age']<=0 or self.cfg['face_revisit_quota']<1:
             raise ValueError('Face revisit age and quota must be positive')
-        if (self.cfg['face_revisit_scheduler'] or self.cfg['object_face_commitment']) and not self.cfg['grounded_surface_coverage']:
+        if self.cfg['region_size']<=0:
+            raise ValueError('region_size must be positive')
+        if (self.cfg['face_revisit_scheduler'] or self.cfg['object_face_commitment'] or self.cfg['region_sweep']) and not self.cfg['grounded_surface_coverage']:
             raise ValueError('Face revisit requires grounded camera surface evidence')
         if self.cfg['face_revisit_scheduler'] and self.cfg['object_face_commitment']:
             raise ValueError('Evaluate face aging and object commitment separately before combining them')
+        if self.cfg['region_sweep'] and (self.cfg['face_revisit_scheduler'] or self.cfg['object_face_commitment']):
+            raise ValueError('Region sweep replaces lower-level scheduling overrides')
         if self.cfg['box_view_interval'] < 0:
             raise ValueError('box_view_interval must be non-negative')
         if self.cfg['stationary_goal_timeout'] < 0:
@@ -118,6 +123,7 @@ class Mission(Node):
         self.surface_observations = np.empty((0,4))
         self.face_revisit_state = None
         self.object_commitment_state = None
+        self.region_sweep_state = None
         self.plan_sequence = 0
         self.map_revision = 0
         self.coverage_frames = []
@@ -675,10 +681,13 @@ class Mission(Node):
                 if '_object_commitment_state' in self.plan_diagnostic:
                     self.object_commitment_state=self.plan_diagnostic.pop('_object_commitment_state')
                     self.plan_diagnostic.update(plan_sequence=self.plan_sequence,map_revision=self.planning_revision)
+                if '_region_sweep_state' in self.plan_diagnostic:
+                    self.region_sweep_state=self.plan_diagnostic.pop('_region_sweep_state')
+                    self.plan_diagnostic.update(plan_sequence=self.plan_sequence,map_revision=self.planning_revision)
                 self.route_tail = self.plan_diagnostic.get('route_tail',self.route_tail)
                 self.plan_future = None
                 self.state = 'EXPLORE'
-                if goal is not None and self.plan_diagnostic.get('selection_policy') in ('overdue_face','object_face_commitment'):
+                if goal is not None and self.plan_diagnostic.get('selection_policy') in ('overdue_face','object_face_commitment','region_sweep'):
                     pose=self.robot_pose()
                     safe,distances=self.grid.reachable(pose[:2],self.cfg['clearance']) if pose is not None else (None,None)
                     r,c=self.grid.index(*goal[:2])
@@ -709,6 +718,10 @@ class Mission(Node):
         self.state = 'PLANNING'
         revisit = None
         commitment = None
+        sweep = None
+        if self.cfg.get('region_sweep',False):
+            elapsed=self.mission_elapsed()
+            sweep=dict(state=self.region_sweep_state,now=elapsed,remaining=self.cfg['duration']-elapsed,size=self.cfg['region_size'])
         if self.cfg.get('object_face_commitment',False):
             elapsed=self.mission_elapsed()
             commitment=dict(state=self.object_commitment_state,now=elapsed,remaining=self.cfg['duration']-elapsed)
@@ -717,7 +730,7 @@ class Mission(Node):
             revisit=dict(state=self.face_revisit_state,now=elapsed,remaining=self.cfg['duration']-elapsed,
                          age=self.cfg['face_revisit_age'],quota=self.cfg['face_revisit_quota'],
                          cost_aware=self.cfg.get('face_revisit_cost_aware',False))
-        if revisit is not None or commitment is not None:
+        if revisit is not None or commitment is not None or sweep is not None:
             self.plan_sequence+=1
             self.planning_revision=self.map_revision
         box_view_interval = self.cfg['box_view_interval'] if approached < self.cfg['target_count'] else 0
@@ -738,7 +751,7 @@ class Mission(Node):
                                               tuple(p for p,_ in self.approach_views),
                                               self.surface_observations.copy() if self.cfg.get('grounded_surface_coverage',False) else None,
                                               self.cfg.get('complete_nearby_object',False),
-                                              self.cfg.get('global_object_revisit',False),revisit,commitment)
+                                              self.cfg.get('global_object_revisit',False),revisit,commitment,sweep)
 
     def mission_elapsed(self):
         if self.started is None:

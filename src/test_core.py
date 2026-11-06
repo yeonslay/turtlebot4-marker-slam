@@ -1013,3 +1013,60 @@ def test_object_commitment_yields_after_two_additional_views_or_insufficient_tim
     _,state,_=continue_object_faces(s,groups,c,a,options,options[0],None,0.)
     _,state,diag=continue_object_faces(s,groups,c,a,options,options[0],state,10.,remaining=25.)
     assert not state and not diag['active']
+
+def test_region_sweep_leaves_local_region_for_unserviced_region():
+    from core import plan_region_sweep
+    faces=np.array([[1.,1.,1.,0.],[9.,1.,1.,0.]])
+    near=(10.,(1.,2.,0.,'inspect'),0.,1.,1.,np.array([True,False]))
+    far=(.1,(8.,2.,0.,'inspect'),0.,1.,8.,np.array([False,True]))
+    first,s,d=plan_region_sweep(faces,[],[near,far],None,0.,600.)
+    assert first is near
+    chosen,s,d=plan_region_sweep(faces,[],[near,far],s,31.,569.)
+    assert chosen is far and d['active_region']=='2,0'
+    assert s['regions']['0,0']['visits']==1
+
+
+def test_region_object_budget_persists_across_region_changes_and_map_jitter():
+    from core import plan_region_sweep
+    faces=np.array([[1.,1.,1.,0.],[1.,2.,0.,1.]])
+    groups=[np.ones(2,dtype=bool)]
+    state=None
+    for i in range(3):
+        goal=(float(i),3.,float(i),'inspect')
+        ranked=[(1.,goal,0.,1.,1.,np.array([True,False]))]
+        chosen,state,_=plan_region_sweep(faces+i*.01,groups,ranked,state,i*10.,600.-i*10.)
+        assert chosen is not None
+    ranked=[(1.,(5.,3.,3.,'inspect'),0.,1.,1.,np.array([True,False]))]
+    chosen,state,d=plan_region_sweep(faces,groups,ranked,state,35.,565.)
+    assert chosen is None and d['rejected']['object_cooldown']==1
+    chosen,_,_=plan_region_sweep(faces,groups,ranked,state,151.,449.)
+    assert chosen is not None
+
+
+def test_region_sweep_does_not_mark_attempts_as_camera_observations():
+    from core import plan_region_sweep
+    s=np.array([[1.,1.,1.,0.]])
+    ranked=[(1.,(1.,2.,0.,'inspect'),0.,1.,1.,np.array([True]))]
+    _,state,_=plan_region_sweep(s,[],ranked,None,0.,600.)
+    copy_state=json.loads(json.dumps(state))
+    chosen,_,diag=plan_region_sweep(s,[],ranked,state,10.,590.)
+    assert chosen is None and diag['rejected']['view_cooldown']==1
+    assert state==copy_state
+    chosen,_,_=plan_region_sweep(s,[],ranked,state,100.,500.)
+    assert chosen is not None # unfinished observations remain retryable
+
+
+def test_region_sweep_limits_stay_and_respects_time_budget():
+    from core import plan_region_sweep
+    faces=np.array([[1.,1.,1.,0.],[9.,1.,1.,0.]])
+    s=None
+    for i in range(2):
+        near=(10.,(1.+i,2.,float(i),'inspect'),0.,1.,1.,np.array([True,False]))
+        far=(.1,(8.,2.,0.,'inspect'),0.,1.,8.,np.array([False,True]))
+        chosen,s,_=plan_region_sweep(faces,[],[near,far],s,i*5.,600.)
+        assert chosen is near
+    third=(10.,(3.,2.,2.,'inspect'),0.,1.,1.,np.array([True,False]))
+    chosen,_,_=plan_region_sweep(faces,[],[third,far],s,10.,590.)
+    assert chosen is far
+    chosen,_,d=plan_region_sweep(faces,[],[far],None,580.,20.)
+    assert chosen is None and d['rejected']['time_budget']==1

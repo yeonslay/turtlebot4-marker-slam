@@ -740,13 +740,81 @@ def continue_object_faces(surfaces,groups,covered,available,ranked,best,state,no
     return best,{},dict(active=False,reason='no_object_commitment')
 
 
+def plan_region_sweep(surfaces,groups,ranked,state,now,remaining,region_size=4.):
+    """Tour sensor-derived observation regions before returning to serviced ones.
+
+    A service attempt is NOT camera evidence. Persistent object/view cooldowns
+    bound retries independently of region switches and moving Hough samples.
+    """
+    state=copy.deepcopy(state or dict(regions={},objects=[],views=[],active=None))
+    state['views']=[v for v in state['views'] if now-v['time']<90.]
+    for obj in state['objects']:
+        obj['attempts']=[t for t in obj['attempts'] if now-t<120.]
+    group_objects=[]
+    used=set()
+    for group in groups or []:
+        face=surfaces[group]
+        if len(face)<2 or np.min(face[:,2:]@face[:,2:].T)>.9:
+            continue
+        center=face[:,:2].mean(axis=0)
+        matches=[(float(np.linalg.norm(center-o['center'])),j) for j,o in enumerate(state['objects']) if j not in used]
+        distance,j=min(matches,default=(math.inf,-1))
+        if distance>=.65:
+            j=len(state['objects']);state['objects'].append(dict(center=center.tolist(),attempts=[]))
+        else:
+            state['objects'][j]['center']=center.tolist()
+        used.add(j);group_objects.append((group,j))
+    options={}; rejected={'view_cooldown':0,'object_cooldown':0,'time_budget':0}
+    for item in ranked:
+        goal=item[1]
+        if 30.+item[4]/.10>=remaining:
+            rejected['time_budget']+=1;continue
+        if any(np.linalg.norm(np.asarray(goal[:2])-v['pose'][:2])<.65 and
+               abs(math.atan2(math.sin(goal[2]-v['pose'][2]),math.cos(goal[2]-v['pose'][2])))<.5
+               for v in state['views']):
+            rejected['view_cooldown']+=1;continue
+        visible=np.flatnonzero(item[5])
+        target=(surfaces[min(visible,key=lambda i:np.linalg.norm(surfaces[i,:2]-goal[:2])),:2]
+                if len(visible) else np.asarray(goal[:2]))
+        objects=[j for group,j in group_objects if np.any(item[5]&group)]
+        object_id=min(objects,key=lambda j:np.linalg.norm(np.asarray(state['objects'][j]['center'])-target)) if objects else None
+        if object_id is not None and len(state['objects'][object_id]['attempts'])>=3:
+            rejected['object_cooldown']+=1;continue
+        cell=np.floor(target/region_size).astype(int)
+        key=f'{cell[0]},{cell[1]}'
+        options.setdefault(key,[]).append((item,object_id))
+    diagnostic=dict(regions=[],rejected=rejected,active_region=None)
+    if not options:
+        return None,state,dict(diagnostic,reason='no_eligible_region')
+    for key,items in options.items():
+        record=state['regions'].setdefault(key,dict(visits=0,last=-1.))
+        diagnostic['regions'].append(dict(key=key,visits=record['visits'],candidates=len(items),
+                                         nearest_path=min(t[0][4] for t in items)))
+    active=state.get('active')
+    keep=active in options and now-state.get('entered',now)<30. and state.get('steps',0)<2
+    if not keep:
+        choices=[k for k in options if k!=active] or list(options)
+        active=min(choices,key=lambda k:(state['regions'][k]['visits'],min(t[0][4] for t in options[k]),
+                                         state['regions'][k]['last']))
+        state.update(active=active,entered=now,steps=0)
+        state['regions'][active]['visits']+=1
+    chosen,object_id=max(options[active],key=lambda pair:pair[0][0])
+    state['steps']+=1;state['regions'][active]['last']=now
+    state['views'].append(dict(pose=list(chosen[1][:3]),time=now))
+    if object_id is not None:
+        state['objects'][object_id]['attempts'].append(now)
+    diagnostic.update(active_region=active,region_steps=state['steps'],kept_region=keep,
+                      object_id=object_id,object_attempts=len(state['objects'][object_id]['attempts']) if object_id is not None else 0)
+    return chosen,state,diagnostic
+
+
 def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
                       mapping_weight=.4,gain_cap=4.,local_radius=6.,standoff=1.5,max_range=2.2,
                       compact_weight=1.,viewpoint_routing=False,route_commitment=0,pending_route=(),
                       paired_box_views=False,box_view_interval=0,avoid_box_backtracking=False,transit_views=(),
                       nearby_box_inspection=False,frontier_first=False,opportunistic_box_range=0.,frontier_min_gain=.5,
                       object_completion_range=0.,confirmed_box_discount=1.,approach_views=(),observed_surfaces=None,
-                      complete_nearby_object=False,global_object_revisit=False,face_revisit=None,object_commitment=None):
+                      complete_nearby_object=False,global_object_revisit=False,face_revisit=None,object_commitment=None,region_sweep=None):
     visibility = visible_surfaces if observed_surfaces is None else visible_surface_patches
     reachability = grid.reachable(robot[:2],clearance)
     r,c = grid.index(*robot[:2])
@@ -809,7 +877,7 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
                               expected_unknown_area_m2=best[2],goal_distance_m=best[3],utility=best[0])
             return best[1],diagnostic
         diagnostic['exploration_phase'] = 'surface_supplement'
-    box_groups = [] if box_view_interval or nearby_box_inspection or confirmed_box_discount<1. or object_commitment is not None else None
+    box_groups = [] if box_view_interval or nearby_box_inspection or confirmed_box_discount<1. or object_commitment is not None or region_sweep is not None else None
     inspections,surfaces,covered,available = inspection_candidates(
         grid,robot[:2],clearance,inspected,blocked,reachability,standoff,max_range,paired_box_views,box_groups,transit_views,
         include_thin=frontier_first and opportunistic_box_range<=0,observed_surfaces=observed_surfaces)
@@ -853,6 +921,15 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
         utility = exploration_utility(goal,robot,distance,gain,visual,visited,mapping_weight,gain_cap)
         ranked.append((utility,goal,gain,visual,distance,visible))
     if ranked:
+        if region_sweep is not None:
+            chosen,state,details=plan_region_sweep(surfaces,box_groups,ranked,region_sweep['state'],
+                region_sweep['now'],region_sweep['remaining'],region_sweep.get('size',4.))
+            diagnostic.update(_region_sweep_state=state,region_sweep=details,selection_policy='region_sweep')
+            if chosen is None:
+                return None,diagnostic
+            diagnostic.update(expected_unknown_area_m2=chosen[2],expected_new_surface_samples=int(chosen[5].sum()),
+                              weighted_surface_reward=chosen[3],utility=chosen[0],goal_distance_m=chosen[4])
+            return chosen[1],diagnostic
         local = [item for item in ranked if item[4]<=local_radius]
         best = max(local or ranked,key=lambda item:item[0])
         if nearby_box_inspection and box_groups:
