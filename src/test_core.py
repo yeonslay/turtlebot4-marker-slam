@@ -963,3 +963,53 @@ def test_cost_aware_revisit_avoids_long_low_utility_detours_but_preserves_aging(
     state['faces'][0]['age']=550.
     chosen,_,_=schedule_face_revisit(faces,[False]*2,[True]*2,[far,near],near,state,1.,599.,cost_aware=True)
     assert chosen is far
+
+def test_object_commitment_starts_with_zero_covered_faces_and_overrides_other_object():
+    from core import continue_object_faces
+    s=np.array([[0.,1.,0.,1.],[1.,0.,1.,0.],[0.,-1.,0.,-1.],[-1.,0.,-1.,0.]])
+    groups=[np.ones(4,dtype=bool)]; covered=np.zeros(4,dtype=bool); available=np.ones(4,dtype=bool)
+    a=(1.,(0.,2.,-math.pi/2,'inspect'),0.,1.,1.,np.array([True,False,False,False]))
+    b=(.5,(2.,0.,math.pi,'inspect'),0.,1.,2.,np.array([False,True,False,False]))
+    other=(10.,(8.,8.,0.,'inspect'),0.,1.,3.,np.zeros(4,dtype=bool))
+    _,state,d=continue_object_faces(s,groups,covered,available,[a,b],a,None,0.)
+    assert d['started'] and not covered.any()
+    chosen,state,d=continue_object_faces(s,groups,covered,available,[a,b,other],other,state,10.)
+    assert chosen is b and d['active'] and state['steps']==2
+    chosen,_,d=continue_object_faces(s,groups,covered,available,[a,b,other],other,state,20.)
+    assert chosen is other and not d['active'] # no untried safe face, do not loop
+
+
+def test_object_commitment_expires_and_does_not_invent_reachability():
+    from core import continue_object_faces
+    s=np.array([[0.,1.,0.,1.],[1.,0.,1.,0.]])
+    groups=[np.ones(2,dtype=bool)]
+    a=(1.,(0.,2.,0.,'inspect'),0.,1.,1.,np.array([True,False]))
+    b=(.5,(2.,0.,0.,'inspect'),0.,1.,2.,np.array([False,True]))
+    _,state,_=continue_object_faces(s,groups,[False]*2,np.ones(2,dtype=bool),[a,b],a,None,0.)
+    chosen,_,d=continue_object_faces(s,groups,[False]*2,np.ones(2,dtype=bool),[a,b],a,state,46.)
+    assert chosen is a and not d['active']
+    chosen,_,d=continue_object_faces(s,groups,[False]*2,np.array([True,False]),[a],a,state,10.)
+    assert chosen is a and not d['active']
+
+
+def test_object_commitment_does_not_treat_parallel_wall_samples_as_object():
+    from core import continue_object_faces
+    s=np.array([[0.,1.,0.,1.],[1.,1.,0.,1.]])
+    a=(1.,(0.,2.,0.,'inspect'),0.,1.,1.,np.array([True,False]))
+    _,state,d=continue_object_faces(s,[np.ones(2,dtype=bool)],[False]*2,np.ones(2,dtype=bool),[a],a,None,0.)
+    assert not state and not d.get('started')
+
+def test_object_commitment_yields_after_two_additional_views_or_insufficient_time():
+    from core import continue_object_faces
+    s=np.array([[0.,1.,0.,1.],[1.,0.,1.,0.],[0.,-1.,0.,-1.],[-1.,0.,-1.,0.]])
+    groups=[np.ones(4,dtype=bool)]; c=np.zeros(4,dtype=bool); a=np.ones(4,dtype=bool)
+    options=[(4.-i,(float(i),2.,0.,'inspect'),0.,1.,1.,np.arange(4)==i) for i in range(4)]
+    _,state,_=continue_object_faces(s,groups,c,a,options,options[0],None,0.)
+    for now in (10.,20.):
+        _,state,diag=continue_object_faces(s,groups,c,a,options,options[0],state,now)
+        assert diag['active']
+    selected,state,diag=continue_object_faces(s,groups,c,a,options,options[0],state,30.)
+    assert selected is options[0] and not state and not diag['active']
+    _,state,_=continue_object_faces(s,groups,c,a,options,options[0],None,0.)
+    _,state,diag=continue_object_faces(s,groups,c,a,options,options[0],state,10.,remaining=25.)
+    assert not state and not diag['active']

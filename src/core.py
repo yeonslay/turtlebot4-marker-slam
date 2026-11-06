@@ -700,13 +700,53 @@ def schedule_face_revisit(surfaces,covered,available,ranked,best,state,now,remai
     return best,state,diagnostic
 
 
+def continue_object_faces(surfaces,groups,covered,available,ranked,best,state,now,remaining=math.inf):
+    """Keep a short commitment to a mapped multi-face object, even at zero coverage."""
+    state=copy.deepcopy(state or {})
+    candidates=[]
+    for group in groups or []:
+        faces=surfaces[group & available]
+        if len(faces)<2 or np.min(faces[:,2:]@faces[:,2:].T)>.9:
+            continue
+        center=surfaces[group,:2].mean(axis=0)
+        candidates.append((group,center))
+    active=None
+    if state.get('center') is not None and now<state['until'] and state['steps']<3:
+        matches=sorted((float(np.linalg.norm(center-state['center'])),i) for i,(_,center) in enumerate(candidates))
+        if matches and matches[0][0]<.65 and (len(matches)<2 or matches[1][0]-matches[0][0]>.15):
+            active=candidates[matches[0][1]]
+    if active is not None:
+        group,center=active
+        pending=group & available & ~covered
+        # Do not keep commanding an unsuccessful view of the same face.
+        for normal in state['attempted_normals']:
+            pending &= surfaces[:,2:]@normal<.94
+        options=[item for item in ranked if item[4]<=4. and 30.+item[4]/.10<remaining and np.any(item[5]&pending)]
+        if options:
+            chosen=max(options,key=lambda item:item[0])
+            state['steps']+=1
+            state['attempted_normals'].extend(surfaces[chosen[5]&pending,2:].tolist())
+            return chosen,state,dict(active=True,center=center.tolist(),steps=state['steps'],until=state['until'])
+    # After exhausting a commitment, allow a normal goal before starting another.
+    if state.get('center') is not None:
+        return best,{},dict(active=False,reason='complete_or_budget_or_no_next_face')
+    if best is not None and best[1][3] in ('inspect','corner','look') and best[4]<=4. and remaining>45.:
+        options=[(group,center) for group,center in candidates if np.any(best[5]&group)]
+        if options:
+            group,center=min(options,key=lambda pair:np.linalg.norm(pair[1]-best[1][:2]))
+            state=dict(center=center.tolist(),until=now+45.,steps=1,
+                       attempted_normals=surfaces[best[5]&group,2:].tolist())
+            return best,state,dict(active=False,started=True,center=center.tolist(),steps=1,until=state['until'])
+    return best,{},dict(active=False,reason='no_object_commitment')
+
+
 def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
                       mapping_weight=.4,gain_cap=4.,local_radius=6.,standoff=1.5,max_range=2.2,
                       compact_weight=1.,viewpoint_routing=False,route_commitment=0,pending_route=(),
                       paired_box_views=False,box_view_interval=0,avoid_box_backtracking=False,transit_views=(),
                       nearby_box_inspection=False,frontier_first=False,opportunistic_box_range=0.,frontier_min_gain=.5,
                       object_completion_range=0.,confirmed_box_discount=1.,approach_views=(),observed_surfaces=None,
-                      complete_nearby_object=False,global_object_revisit=False,face_revisit=None):
+                      complete_nearby_object=False,global_object_revisit=False,face_revisit=None,object_commitment=None):
     visibility = visible_surfaces if observed_surfaces is None else visible_surface_patches
     reachability = grid.reachable(robot[:2],clearance)
     r,c = grid.index(*robot[:2])
@@ -769,7 +809,7 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
                               expected_unknown_area_m2=best[2],goal_distance_m=best[3],utility=best[0])
             return best[1],diagnostic
         diagnostic['exploration_phase'] = 'surface_supplement'
-    box_groups = [] if box_view_interval or nearby_box_inspection or confirmed_box_discount<1. else None
+    box_groups = [] if box_view_interval or nearby_box_inspection or confirmed_box_discount<1. or object_commitment is not None else None
     inspections,surfaces,covered,available = inspection_candidates(
         grid,robot[:2],clearance,inspected,blocked,reachability,standoff,max_range,paired_box_views,box_groups,transit_views,
         include_thin=frontier_first and opportunistic_box_range<=0,observed_surfaces=observed_surfaces)
@@ -913,6 +953,13 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
             if details['selected_id'] is not None:
                 diagnostic['selection_policy']='overdue_face'
                 diagnostic.pop('route_tail',None)
+        if object_commitment is not None:
+            best,state,details=continue_object_faces(surfaces,box_groups,covered,available,ranked,best,
+                object_commitment['state'],object_commitment['now'],object_commitment['remaining'])
+            diagnostic.update(_object_commitment_state=state,object_commitment=details)
+            if details['active']:
+                diagnostic['selection_policy']='object_face_commitment'
+                diagnostic.pop('route_tail',None)
         count = (visibility(grid,surfaces,best[1][:3],max_range) & ~covered & available).sum()
         diagnostic.update(expected_unknown_area_m2=best[2],expected_new_surface_samples=int(count),
                           weighted_surface_reward=best[3],utility=best[0])
@@ -923,6 +970,8 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
             face_revisit['state'],face_revisit['now'],face_revisit['remaining'],
             face_revisit.get('age',90.),face_revisit.get('quota',3),face_revisit.get('cost_aware',False))
         diagnostic.update(_face_revisit_state=state,face_revisit=details)
+    if object_commitment is not None:
+        diagnostic['_object_commitment_state']={}
     return None,diagnostic
 
 
