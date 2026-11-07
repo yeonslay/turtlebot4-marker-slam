@@ -215,6 +215,19 @@ def test_inspection_visits_box_back_and_stops_revisiting_observed_faces():
     assert not inspection_candidates(grid,robot,.30,inspected)[0]
 
 
+def test_diagonal_nearby_inspection_does_not_become_zero_motion_nav_goal():
+    cells=np.zeros((100,100),dtype=int)
+    cells[40:60,60:70]=100
+    grid=Grid(cells,.05,(-2.,-2.,0.))
+    # Grid path is 0.30 m, while Euclidean distance is inside Nav2's 0.25 m tolerance.
+    robot=np.array([-.4750000238418579+.17,.5+.17])
+    candidates,_,_,_=inspection_candidates(grid,robot,.30,observed_surfaces=np.empty((0,4)))
+    moves=[g for g in candidates if g[3]=='inspect']
+    assert moves and all(np.linalg.norm(np.asarray(g[:2])-robot)>=.4 for g in moves)
+    # Turning to observe from the actual position remains available.
+    assert any(g[3]=='look' for g in candidates)
+
+
 def test_long_wall_is_sampled_and_one_view_does_not_cover_it_all():
     cells = np.zeros((100,100),dtype=int)
     cells[:,10] = 100
@@ -703,7 +716,7 @@ def test_opportunistic_box_view_interrupts_frontier_before_leaving_nearby_object
 
 def test_demo_wall_targets_are_outside_trim_and_visible_from_reachable_view():
     scene=load_scene(config_path='resources/demo_boxes_walls.yaml')
-    for seed,walls in [(4101,1),(4102,2),(4103,0)]:
+    for seed,walls in [(4101,1),(4102,2),(4103,0),(5113,2)]:
         scene['randomization']['wall_marker_count']=walls
         sampled=randomize_scene(scene,seed)
         width,length=sampled['room_size']
@@ -714,6 +727,9 @@ def test_demo_wall_targets_are_outside_trim_and_visible_from_reachable_view():
             face=np.array([target['x'],target['y']])
             assert grid.line_clear(face-normal,face-normal*.04)
             if target['attached_to'].startswith('wall_'):
+                tangent=np.array([-normal[1],normal[0]])
+                assert all(grid.line_clear(face-normal,face-normal*.04+tangent*offset)
+                           for offset in (-target['size']*.65,0.,target['size']*.65))
                 assert abs(target['x'])<=width/2-.074 and abs(target['y'])<=length/2-.074
 
 

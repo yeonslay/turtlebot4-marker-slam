@@ -134,7 +134,9 @@ def randomize_scene(template,seed):
                     view = face-np.array([math.cos(yaw),math.sin(yaw)])
                     vr,vc = math.floor((view[1]+length/2)/resolution),math.floor((view[0]+width/2)/resolution)
                     if (labels[vr,vc] == labels[row,col]
-                            and visibility_grid.line_clear(view,face-np.array([math.cos(yaw),math.sin(yaw)])*.04)
+                            and all(visibility_grid.line_clear(view,
+                                face-np.array([math.cos(yaw),math.sin(yaw)])*.04+np.asarray(tangent)*offset)
+                                for offset in (-target['size']*.65,0.,target['size']*.65))
                             and all(target_hidden(scene,p,candidate,visibility_grid) for p in poses)):
                         candidates.append(candidate)
             if not candidates:

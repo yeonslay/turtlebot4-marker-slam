@@ -453,7 +453,10 @@ def inspection_candidates(grid,robot,clearance,inspected=(),blocked=(),reachabil
             if not visibility(grid,surfaces[i:i+1],(*view,heading),max_range)[0]:
                 continue
             available[i] = True
-            if covered[i] or distances[r,c] < .25 or any(np.linalg.norm(view-p) < .65 for p in blocked):
+            # Grid path length can exceed Nav2's tolerance even when the actual
+            # goal is already within it. Keep translation goals outside that
+            # radius; the look candidate below observes from the real position.
+            if covered[i] or np.linalg.norm(view-robot[:2]) < .4 or any(np.linalg.norm(view-p) < .65 for p in blocked):
                 continue
             candidates.append((*view,heading,'inspect'))
             break
