@@ -228,6 +228,25 @@ def test_diagonal_nearby_inspection_does_not_become_zero_motion_nav_goal():
     assert any(g[3]=='look' for g in candidates)
 
 
+def test_failed_same_position_look_is_not_selected_continuously():
+    cells=np.zeros((100,100),dtype=int)
+    cells[40:60,60:70]=100
+    grid=Grid(cells,.05,(-2.,-2.,0.))
+    robot=np.array([0.,0.])
+    args=dict(observed_surfaces=np.empty((0,4)))
+    candidates,_,covered,_=inspection_candidates(grid,robot,.30,**args)
+    look=next(g for g in candidates if g[3]=='look')
+    repeated,_,after,_=inspection_candidates(grid,robot,.30,inspected=[look[:3]]*8,**args)
+    assert not any(g[3]=='look' and abs(math.atan2(math.sin(g[2]-look[2]),math.cos(g[2]-look[2])))<.2
+                   for g in repeated)
+    assert any(g[3]=='inspect' for g in repeated)
+    # A failed viewing attempt must not mark the face as actually observed.
+    assert np.array_equal(covered,after) and not after.any()
+    # After other viewpoints, the old direction may be tried again.
+    later,_,_,_=inspection_candidates(grid,robot,.30,inspected=[look[:3]]+[(3.,3.,0.)]*8,**args)
+    assert any(g[3]=='look' and g[2]==look[2] for g in later)
+
+
 def test_long_wall_is_sampled_and_one_view_does_not_cover_it_all():
     cells = np.zeros((100,100),dtype=int)
     cells[:,10] = 100

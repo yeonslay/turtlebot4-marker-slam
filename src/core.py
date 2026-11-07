@@ -463,7 +463,12 @@ def inspection_candidates(grid,robot,clearance,inspected=(),blocked=(),reachabil
         # A new camera direction at the current safe position costs only a turn.
         bearing = math.atan2(y-robot[1],x-robot[0])
         look = (*robot[:2],bearing,'look')
-        if not covered[i] and not any(np.linalg.norm(np.asarray(robot[:2])-p)<.4 for p in blocked):
+        # A predicted view may yield no camera evidence. Do not repeat the same
+        # settled view indefinitely, but keep the face unobserved and allow a
+        # retry after other viewpoints instead of permanently retiring it.
+        repeated_look = any(p[2] is not None and np.linalg.norm(np.asarray(robot[:2])-p[:2])<.25 and
+            abs(math.atan2(math.sin(bearing-p[2]),math.cos(bearing-p[2])))<.2 for p in inspected[-8:])
+        if not covered[i] and not repeated_look and not any(np.linalg.norm(np.asarray(robot[:2])-p)<.4 for p in blocked):
             if visibility(grid,surfaces[i:i+1],look[:3],max_range)[0]:
                 available[i] = True
                 candidates.append(look)
