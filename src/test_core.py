@@ -1273,3 +1273,45 @@ def test_simple_policy_bypasses_legacy_overrides(monkeypatch):
         observed_surfaces=np.empty((0,4)),simple_remaining=600.,
         face_revisit={},nearby_box_inspection=True,complete_nearby_object=True)
     assert goal and diag['selection_policy']=='simple_global'
+
+
+def test_balanced_score_visits_box_face_then_yields_to_wall(monkeypatch):
+    import core
+    grid=Grid(np.zeros((160,160),dtype=int),.05,(0.,0.,0.))
+    robot=np.array([2.,2.,0.]);wall=(2.,3.,math.pi/2,'inspect');box=(5.,2.,0.,'inspect')
+    surfaces=np.array([[float(x),4.,0.,-1.] for x in range(12)]+[[6.,2.,-1.,0.]])
+    covered=np.zeros(13,dtype=bool);available=np.ones(13,dtype=bool)
+    monkeypatch.setattr(core,'inspection_candidates',lambda *a,**k:([wall,box],surfaces,covered,available))
+    monkeypatch.setattr(core,'frontier_candidates',lambda *a,**k:[])
+    monkeypatch.setattr(core,'mapping_gain',lambda *a,**k:0.)
+    monkeypatch.setattr(core,'surface_weights',lambda *a,**k:np.array([1.]*12+[3.]))
+    monkeypatch.setattr(core,'visible_surface_patches',lambda g,s,p,r:np.array([p[0]==wall[0]]*12+[p[0]==box[0]]))
+    kwargs=dict(observed_surfaces=np.empty((0,4)),simple_remaining=600.)
+    goal,diag=plan_mission_goal(grid,robot,.3,[],[],[],**kwargs)
+    assert goal==box  # A farther unseen box face beats many nearby wall samples.
+    assert diag['object_faces']==1 and diag['wall_views']==0
+    covered[-1]=True
+    goal,diag=plan_mission_goal(grid,robot,.3,[],[],[],**kwargs)
+    assert goal==wall  # Actual observation removes the object's reward.
+    score=diag['utility']
+    covered[:11]=True
+    goal,diag=plan_mission_goal(grid,robot,.3,[],[],[],**kwargs)
+    assert goal==wall and diag['utility']==pytest.approx(score)
+
+
+def test_balanced_geometry_distinguishes_box_from_wall_fragment():
+    cells=np.zeros((160,160),dtype=int)
+    cells[40:53,40:53]=100;cells[100,30:120]=100
+    grid=Grid(cells,.05,(0.,0.,0.))
+    faces=np.array([[2.,2.3,-1.,0.],[3.,5.,0.,-1.]])
+    weights=surface_weights(grid,faces,3.,oriented=True)
+    assert weights[0]>weights[1] and weights[1]==1.
+
+
+def test_balanced_geometry_does_not_treat_diagonal_wall_as_box():
+    cells=np.zeros((100,100),dtype=int)
+    for i in range(25,66):
+        cells[i,i]=100
+    grid=Grid(cells,.05,(0.,0.,0.))
+    face=np.array([[2.025,2.025,-math.sqrt(.5),math.sqrt(.5)]])
+    assert surface_weights(grid,face,3.,oriented=True)[0]==1.

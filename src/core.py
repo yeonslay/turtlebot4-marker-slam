@@ -537,7 +537,7 @@ def mapping_gain(grid,position,occluders):
     return len(np.unique(bins,axis=0))*(scale*grid.resolution)**2
 
 
-def surface_weights(grid,surfaces,compact_weight):
+def surface_weights(grid,surfaces,compact_weight,oriented=False):
     """Balance isolated short objects against dense samples on long walls."""
     weights = np.ones(len(surfaces))
     if compact_weight==1. or not len(surfaces):
@@ -545,12 +545,21 @@ def surface_weights(grid,surfaces,compact_weight):
     occupied = grid.cells >= 65
     labels,_ = ndimage.label(ndimage.binary_dilation(occupied),structure=np.ones((3,3)))
     objects = ndimage.find_objects(labels)
+    extents = {}
     for i,surface in enumerate(surfaces):
         r,c = grid.index(*surface[:2])
         if not grid.inside(r,c) or labels[r,c]==0:
             continue
         bounds = objects[labels[r,c]-1]
         extent = [(s.stop-s.start)*grid.resolution for s in bounds]
+        if oriented:
+            import cv2
+            label = int(labels[r,c])
+            if label not in extents:
+                rows,cols = np.where((labels[bounds]==label) & occupied[bounds])
+                points = np.float32(np.column_stack((cols,rows)))*grid.resolution
+                extents[label] = cv2.minAreaRect(points)[1]
+            extent = extents[label]
         if .3<min(extent) and max(extent)<3.5:
             weights[i] = compact_weight
     return weights
@@ -1227,6 +1236,7 @@ def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
         paired_box_views=True,transit_views=transit_views,observed_surfaces=observed_surfaces)
     frontiers=frontier_candidates(grid,robot[:2],reachability,blocked)
     occluders=ndimage.binary_dilation(grid.cells>=65)
+    compact=surface_weights(grid,surfaces,3.,oriented=True)>1.
     options=[]
     for goal in inspections+frontiers:
         r,c=grid.index(*goal[:2])
@@ -1241,17 +1251,23 @@ def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
         gain=0. if goal[3]=='look' else mapping_gain(grid,goal[:2],occluders)
         if not visible.any() and gain<.5:
             continue
-        reward=2.*math.sqrt(min(int(visible.sum()),4))+mapping_weight*min(gain,gain_cap)
+        # Wall sample density must not outweigh an unseen small-object face.
+        # Only camera-unobserved samples earn reward; covered faces never do.
+        wall_views=int(np.any(visible & ~compact))
+        object_faces=int(np.count_nonzero(visible & compact))
+        visual_reward=2.*wall_views+6.*math.sqrt(min(object_faces,2))
+        reward=visual_reward+mapping_weight*min(gain,gain_cap)
         repeats=sum(math.exp(-np.linalg.norm(np.asarray(goal[:2])-p)**2/.5) for p in visited)
         score=reward/(cost+5.*repeats)
-        options.append((score,goal,gain,visible,distance,cost))
-    diagnostic.update(selection_policy='simple_global',frontier_candidates=len(frontiers),
+        options.append((score,goal,gain,visible,distance,cost,wall_views,object_faces,visual_reward))
+    diagnostic.update(selection_policy='simple_global',score_version='balanced_faces',frontier_candidates=len(frontiers),
         surface_candidates=len(inspections),feasible_candidates=len(options),
         reachable_surface_samples=int(available.sum()),observed_surface_samples=int((covered&available).sum()))
     if not options:
         return None,diagnostic
-    score,goal,gain,visible,distance,cost=max(options,key=lambda item:item[0])
+    score,goal,gain,visible,distance,cost,wall_views,object_faces,visual_reward=max(options,key=lambda item:item[0])
     diagnostic.update(utility=score,expected_unknown_area_m2=gain,
         expected_new_surface_samples=int(visible.sum()),goal_distance_m=distance,
-        estimated_seconds=cost,goal_surfaces=surfaces[visible].tolist())
+        estimated_seconds=cost,wall_views=wall_views,object_faces=object_faces,visual_reward=visual_reward,
+        goal_surfaces=surfaces[visible].tolist())
     return goal,diagnostic
