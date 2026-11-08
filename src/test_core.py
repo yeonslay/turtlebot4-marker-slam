@@ -1296,7 +1296,7 @@ def test_balanced_score_visits_box_face_then_yields_to_wall(monkeypatch):
     score=diag['utility']
     covered[:11]=True
     goal,diag=plan_mission_goal(grid,robot,.3,[],[],[],**kwargs)
-    assert goal==wall and diag['utility']==pytest.approx(score)
+    assert goal==wall and diag['utility']<=score  # Nearby observed wall patches reduce spatial novelty.
 
 
 def test_balanced_geometry_distinguishes_box_from_wall_fragment():
@@ -1315,3 +1315,21 @@ def test_balanced_geometry_does_not_treat_diagonal_wall_as_box():
     grid=Grid(cells,.05,(0.,0.,0.))
     face=np.array([[2.025,2.025,-math.sqrt(.5),math.sqrt(.5)]])
     assert surface_weights(grid,face,3.,oriented=True)[0]==1.
+
+
+def test_wall_novelty_prefers_unobserved_region_without_extra_scheduler(monkeypatch):
+    import core
+    grid=Grid(np.zeros((200,200),dtype=int),.05,(0.,0.,0.));robot=np.array([2.,2.,0.])
+    near=(3.5,2.,0.,'inspect');far=(8.,2.,0.,'inspect')
+    surfaces=np.array([[4.,2.,-1.,0.],[9.,2.,-1.,0.],[4.,2.1,-1.,0.]])
+    covered=np.array([False,False,True]);available=np.ones(3,dtype=bool)
+    monkeypatch.setattr(core,'inspection_candidates',lambda *a,**k:([near,far],surfaces,covered,available))
+    monkeypatch.setattr(core,'frontier_candidates',lambda *a,**k:[])
+    monkeypatch.setattr(core,'mapping_gain',lambda *a,**k:0.)
+    monkeypatch.setattr(core,'surface_weights',lambda *a,**k:np.ones(3))
+    monkeypatch.setattr(core,'visible_surface_patches',lambda g,s,p,r:np.array([p[0]==3.5,p[0]==8.,False]))
+    kwargs=dict(observed_surfaces=np.empty((0,4)),simple_remaining=600.)
+    goal,diag=plan_mission_goal(grid,robot,.3,[],[],[],**kwargs)
+    assert goal==far and diag['wall_region_novelty']>.9
+    covered[1]=True
+    assert plan_mission_goal(grid,robot,.3,[],[],[],**kwargs)[0]==near

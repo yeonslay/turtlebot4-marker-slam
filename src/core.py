@@ -1237,6 +1237,14 @@ def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
     frontiers=frontier_candidates(grid,robot[:2],reachability,blocked)
     occluders=ndimage.binary_dilation(grid.cells>=65)
     compact=surface_weights(grid,surfaces,3.,oriented=True)>1.
+    # Spatial novelty is measured against camera-covered wall patches, not
+    # robot visits, map exploration, elapsed time, or simulator truth.
+    wall_novelty=np.ones(len(surfaces))
+    seen_walls=surfaces[covered & ~compact]
+    if len(seen_walls):
+        separation=np.linalg.norm(surfaces[:,None,:2]-seen_walls[None,:,:2],axis=2)
+        separation[surfaces[:,2:]@seen_walls[:,2:].T<.94]=np.inf
+        wall_novelty=np.minimum(separation.min(axis=1),3.)/3.
     options=[]
     for goal in inspections+frontiers:
         r,c=grid.index(*goal[:2])
@@ -1255,19 +1263,20 @@ def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
         # Only camera-unobserved samples earn reward; covered faces never do.
         wall_views=int(np.any(visible & ~compact))
         object_faces=int(np.count_nonzero(visible & compact))
+        novelty=float(wall_novelty[visible & ~compact].max()) if wall_views else 0.
         visual_reward=2.*wall_views+6.*math.sqrt(min(object_faces,2))
         reward=visual_reward+mapping_weight*min(gain,gain_cap)
         repeats=sum(math.exp(-np.linalg.norm(np.asarray(goal[:2])-p)**2/.5) for p in visited)
-        score=reward/(cost+5.*repeats)
-        options.append((score,goal,gain,visible,distance,cost,wall_views,object_faces,visual_reward))
-    diagnostic.update(selection_policy='simple_global',score_version='balanced_faces',frontier_candidates=len(frontiers),
+        score=reward/(cost+5.*repeats)+.09*novelty
+        options.append((score,goal,gain,visible,distance,cost,wall_views,object_faces,visual_reward,novelty))
+    diagnostic.update(selection_policy='simple_global',score_version='wall_region_utility',frontier_candidates=len(frontiers),
         surface_candidates=len(inspections),feasible_candidates=len(options),
         reachable_surface_samples=int(available.sum()),observed_surface_samples=int((covered&available).sum()))
     if not options:
         return None,diagnostic
-    score,goal,gain,visible,distance,cost,wall_views,object_faces,visual_reward=max(options,key=lambda item:item[0])
+    score,goal,gain,visible,distance,cost,wall_views,object_faces,visual_reward,novelty=max(options,key=lambda item:item[0])
     diagnostic.update(utility=score,expected_unknown_area_m2=gain,
         expected_new_surface_samples=int(visible.sum()),goal_distance_m=distance,
-        estimated_seconds=cost,wall_views=wall_views,object_faces=object_faces,visual_reward=visual_reward,
+        estimated_seconds=cost,wall_region_novelty=novelty,wall_views=wall_views,object_faces=object_faces,visual_reward=visual_reward,
         goal_surfaces=surfaces[visible].tolist())
     return goal,diagnostic
