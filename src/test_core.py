@@ -1242,3 +1242,34 @@ def test_bounded_revisit_does_not_revisit_identified_object_or_interrupt_pending
     chosen,_,diag=schedule_face_revisit(faces,[False]*2,[True]*2,[old,base],base,state,300.,300.,180.,1,True,True,300.,
                                       revisit_allowed=np.ones(2,dtype=bool),protect_baseline=False)
     assert chosen is old and diag['override_count']==1
+
+
+def test_simple_policy_global_coverage_deadline_and_blocked_retry():
+    from core import camera_surface_evidence
+    cells=np.zeros((160,160),dtype=int)
+    cells[[0,-1],:]=100;cells[:,[0,-1]]=100;cells[70:82,70:82]=100
+    grid=Grid(cells,.05,(0.,0.,0.));robot=np.array([3.775,2.3,math.pi/2])
+    seen=camera_surface_evidence(grid,[robot]*3,2.4)
+    kwargs=dict(max_range=2.4,observed_surfaces=seen,simple_remaining=600.)
+    goal,diag=plan_mission_goal(grid,robot,.3,[],[],[],**kwargs)
+    assert goal and diag['selection_policy']=='simple_global'
+    assert diag['expected_new_surface_samples']>0
+    original=seen.copy()
+    alternate,other=plan_mission_goal(grid,robot,.3,[],[],[goal[:2]],**kwargs)
+    assert alternate and np.linalg.norm(np.array(alternate[:2])-goal[:2])>=.65
+    assert np.array_equal(seen,original)
+    kwargs['simple_remaining']=5.
+    assert plan_mission_goal(grid,robot,.3,[],[],[],**kwargs)[0] is None
+
+
+def test_simple_policy_bypasses_legacy_overrides(monkeypatch):
+    import core
+    def forbidden(*args,**kwargs):
+        pytest.fail('legacy scheduler called by simple policy')
+    monkeypatch.setattr(core,'schedule_face_revisit',forbidden)
+    cells=np.zeros((100,100),dtype=int);cells[45:55,45:55]=100
+    grid=Grid(cells,.05,(0.,0.,0.))
+    goal,diag=plan_mission_goal(grid,np.array([2.5,1.,0.]),.3,[],[],[],
+        observed_surfaces=np.empty((0,4)),simple_remaining=600.,
+        face_revisit={},nearby_box_inspection=True,complete_nearby_object=True)
+    assert goal and diag['selection_policy']=='simple_global'

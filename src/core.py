@@ -888,7 +888,7 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
                       paired_box_views=False,box_view_interval=0,avoid_box_backtracking=False,transit_views=(),
                       nearby_box_inspection=False,frontier_first=False,opportunistic_box_range=0.,frontier_min_gain=.5,
                       object_completion_range=0.,confirmed_box_discount=1.,approach_views=(),observed_surfaces=None,
-                      complete_nearby_object=False,global_object_revisit=False,face_revisit=None,object_commitment=None,region_sweep=None):
+                      complete_nearby_object=False,global_object_revisit=False,face_revisit=None,object_commitment=None,region_sweep=None,simple_remaining=None):
     visibility = visible_surfaces if observed_surfaces is None else visible_surface_patches
     reachability = grid.reachable(robot[:2],clearance)
     r,c = grid.index(*robot[:2])
@@ -901,6 +901,10 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
                                view_blocked=approach_views)
             if goal is not None:
                 return goal,diagnostic
+    if simple_remaining is not None:
+        return plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
+            reachability,standoff,max_range,transit_views,observed_surfaces,
+            mapping_weight,gain_cap,simple_remaining,diagnostic)
     frontiers = frontier_candidates(grid,robot[:2],reachability,blocked)
     opportunistic = None
     if opportunistic_box_range>0:
@@ -1212,3 +1216,42 @@ class TargetRegistry:
                 continue
             unique.append(record)
         return sorted(unique,key=lambda r:r['id'])
+
+
+def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
+                            reachability,standoff,max_range,transit_views,observed_surfaces,
+                            mapping_weight,gain_cap,remaining,diagnostic):
+    """One global ranking; only actual camera evidence retires surface patches."""
+    inspections,surfaces,covered,available=inspection_candidates(
+        grid,robot[:2],clearance,inspected,blocked,reachability,standoff,max_range,
+        paired_box_views=True,transit_views=transit_views,observed_surfaces=observed_surfaces)
+    frontiers=frontier_candidates(grid,robot[:2],reachability,blocked)
+    occluders=ndimage.binary_dilation(grid.cells>=65)
+    options=[]
+    for goal in inspections+frontiers:
+        r,c=grid.index(*goal[:2])
+        distance=float(reachability[1][r,c])
+        bearing=math.atan2(goal[1]-robot[1],goal[0]-robot[0]) if distance>.1 else goal[2]
+        turning=abs(math.atan2(math.sin(bearing-robot[2]),math.cos(bearing-robot[2])))
+        turning+=abs(math.atan2(math.sin(goal[2]-bearing),math.cos(goal[2]-bearing)))
+        cost=8.+distance/.15+turning/.5
+        if cost+10.>remaining:
+            continue
+        visible=visible_surface_patches(grid,surfaces,goal[:3],max_range)&~covered&available
+        gain=0. if goal[3]=='look' else mapping_gain(grid,goal[:2],occluders)
+        if not visible.any() and gain<.5:
+            continue
+        reward=2.*math.sqrt(min(int(visible.sum()),4))+mapping_weight*min(gain,gain_cap)
+        repeats=sum(math.exp(-np.linalg.norm(np.asarray(goal[:2])-p)**2/.5) for p in visited)
+        score=reward/(cost+5.*repeats)
+        options.append((score,goal,gain,visible,distance,cost))
+    diagnostic.update(selection_policy='simple_global',frontier_candidates=len(frontiers),
+        surface_candidates=len(inspections),feasible_candidates=len(options),
+        reachable_surface_samples=int(available.sum()),observed_surface_samples=int((covered&available).sum()))
+    if not options:
+        return None,diagnostic
+    score,goal,gain,visible,distance,cost=max(options,key=lambda item:item[0])
+    diagnostic.update(utility=score,expected_unknown_area_m2=gain,
+        expected_new_surface_samples=int(visible.sum()),goal_distance_m=distance,
+        estimated_seconds=cost,goal_surfaces=surfaces[visible].tolist())
+    return goal,diagnostic

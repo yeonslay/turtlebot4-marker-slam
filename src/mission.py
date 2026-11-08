@@ -49,7 +49,7 @@ class Mission(Node):
                         camera_observation_range=2.2,
                         record_transit_views=False,rgb_candidate_approach=False,frontier_first=False,
                         grounded_surface_coverage=False,rgb_reacquire_view=False,rgb_keep_view=False,rgb_edge_step=False,
-                        complete_nearby_object=False,
+                        complete_nearby_object=False,simple_exploration=False,
                         face_revisit_scheduler=False,face_revisit_age=90.,face_revisit_quota=3,
                         face_revisit_cost_aware=False,face_revisit_bounded=False,
                         object_face_commitment=False,
@@ -760,7 +760,8 @@ class Mission(Node):
                                               tuple(p for p,_ in self.approach_views),
                                               self.surface_observations.copy() if self.cfg.get('grounded_surface_coverage',False) else None,
                                               self.cfg.get('complete_nearby_object',False),
-                                              self.cfg.get('global_object_revisit',False),revisit,commitment,sweep)
+                                              self.cfg.get('global_object_revisit',False),revisit,commitment,sweep,
+                                              self.cfg['duration']-self.mission_elapsed() if self.cfg.get('simple_exploration',False) else None)
 
     def mission_elapsed(self):
         if self.started is None:
