@@ -1350,11 +1350,15 @@ def test_wall_gap_reward_prefers_one_view_of_a_reachable_recess(monkeypatch):
     monkeypatch.setattr(core,'frontier_candidates',lambda *a,**k:[])
     monkeypatch.setattr(core,'mapping_gain',lambda *a,**k:0.)
     monkeypatch.setattr(core,'surface_weights',lambda *a,**k:np.ones(len(surfaces)))
+    recess_view = np.array([False,True,True,True])
     monkeypatch.setattr(core,'visible_surface_patches',lambda g,s,p,r:
-                        np.array([True,False,False,False] if p[0]==near[0] else [False,True,True,True]))
+                        np.array([True,False,False,False]) if p[0]==near[0] else recess_view.copy())
     args = (grid,robot,.3,[],[],[])
     settings = dict(observed_surfaces=np.empty((0,4)),simple_remaining=600.)
     assert plan_mission_goal(*args,**settings)[0]==near
     assert plan_mission_goal(*args,**settings,close_wall_gaps=True)[0]==recess
+    recess_view[-1] = False
+    assert plan_mission_goal(*args,**settings,close_wall_gaps=True)[0]==near
     covered[1:3] = True
+    recess_view[-1] = True
     assert plan_mission_goal(*args,**settings,close_wall_gaps=True)[0]==near

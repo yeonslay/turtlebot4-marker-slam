@@ -1281,12 +1281,12 @@ def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
         gap_fraction = 0.
         if len(gap_sizes) and wall_views:
             hits = np.bincount(gap_labels[visible[wall_gaps]],minlength=len(gap_sizes))
-            # A short coherent gap can be retired in one view. Isolated samples,
-            # covered patches and dense but unrelated walls earn no extra credit.
-            gap_fraction = float(np.max(np.where(hits>=2,hits/gap_sizes,0.)))
+            # Reward a complete short gap. Partial views of long stretches
+            # keep the baseline score so they cannot crowd out object faces.
+            gap_fraction = float(np.any((gap_sizes>=2) & (gap_sizes<=4) & (hits==gap_sizes)))
         score=reward/(cost+5.*repeats)+.09*novelty+.06*gap_fraction
         options.append((score,goal,gain,visible,distance,cost,wall_views,object_faces,visual_reward,novelty,gap_fraction))
-    diagnostic.update(selection_policy='simple_global',score_version='wall_gap_utility' if close_wall_gaps else 'wall_region_utility',frontier_candidates=len(frontiers),
+    diagnostic.update(selection_policy='simple_global',score_version='short_wall_gap_utility' if close_wall_gaps else 'wall_region_utility',frontier_candidates=len(frontiers),
         surface_candidates=len(inspections),feasible_candidates=len(options),
         reachable_surface_samples=int(available.sum()),observed_surface_samples=int((covered&available).sum()))
     if not options:
