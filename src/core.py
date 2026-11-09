@@ -6,6 +6,7 @@ import copy
 
 import numpy as np
 from scipy import ndimage
+from scipy.sparse.csgraph import connected_components
 
 
 def rotation(q):
@@ -897,7 +898,7 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
                       paired_box_views=False,box_view_interval=0,avoid_box_backtracking=False,transit_views=(),
                       nearby_box_inspection=False,frontier_first=False,opportunistic_box_range=0.,frontier_min_gain=.5,
                       object_completion_range=0.,confirmed_box_discount=1.,approach_views=(),observed_surfaces=None,
-                      complete_nearby_object=False,global_object_revisit=False,face_revisit=None,object_commitment=None,region_sweep=None,simple_remaining=None):
+                      complete_nearby_object=False,global_object_revisit=False,face_revisit=None,object_commitment=None,region_sweep=None,simple_remaining=None,close_wall_gaps=False):
     visibility = visible_surfaces if observed_surfaces is None else visible_surface_patches
     reachability = grid.reachable(robot[:2],clearance)
     r,c = grid.index(*robot[:2])
@@ -913,7 +914,7 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
     if simple_remaining is not None:
         return plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
             reachability,standoff,max_range,transit_views,observed_surfaces,
-            mapping_weight,gain_cap,simple_remaining,diagnostic)
+            mapping_weight,gain_cap,simple_remaining,diagnostic,close_wall_gaps)
     frontiers = frontier_candidates(grid,robot[:2],reachability,blocked)
     opportunistic = None
     if opportunistic_box_range>0:
@@ -1229,7 +1230,7 @@ class TargetRegistry:
 
 def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
                             reachability,standoff,max_range,transit_views,observed_surfaces,
-                            mapping_weight,gain_cap,remaining,diagnostic):
+                            mapping_weight,gain_cap,remaining,diagnostic,close_wall_gaps=False):
     """One global ranking; only actual camera evidence retires surface patches."""
     inspections,surfaces,covered,available=inspection_candidates(
         grid,robot[:2],clearance,inspected,blocked,reachability,standoff,max_range,
@@ -1245,6 +1246,16 @@ def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
         separation=np.linalg.norm(surfaces[:,None,:2]-seen_walls[None,:,:2],axis=2)
         separation[surfaces[:,2:]@seen_walls[:,2:].T<.94]=np.inf
         wall_novelty=np.minimum(separation.min(axis=1),3.)/3.
+    wall_gaps = np.flatnonzero(~covered & available & ~compact)
+    gap_sizes = np.empty(0,dtype=int)
+    if close_wall_gaps and len(wall_gaps):
+        patches = surfaces[wall_gaps]
+        offsets = patches[:,None,:2]-patches[None,:,:2]
+        same_plane = (np.abs(np.sum(offsets*patches[:,None,2:],axis=2))<.25)
+        adjacent = ((patches[:,2:]@patches[:,2:].T>.94) & same_plane & same_plane.T
+                    & (np.linalg.norm(offsets,axis=2)<1.1))
+        _,gap_labels = connected_components(adjacent,directed=False)
+        gap_sizes = np.bincount(gap_labels)
     options=[]
     for goal in inspections+frontiers:
         r,c=grid.index(*goal[:2])
@@ -1267,16 +1278,24 @@ def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
         visual_reward=2.*wall_views+6.*math.sqrt(min(object_faces,2))
         reward=visual_reward+mapping_weight*min(gain,gain_cap)
         repeats=sum(math.exp(-np.linalg.norm(np.asarray(goal[:2])-p)**2/.5) for p in visited)
-        score=reward/(cost+5.*repeats)+.09*novelty
-        options.append((score,goal,gain,visible,distance,cost,wall_views,object_faces,visual_reward,novelty))
-    diagnostic.update(selection_policy='simple_global',score_version='wall_region_utility',frontier_candidates=len(frontiers),
+        gap_fraction = 0.
+        if len(gap_sizes) and wall_views:
+            hits = np.bincount(gap_labels[visible[wall_gaps]],minlength=len(gap_sizes))
+            # A short coherent gap can be retired in one view. Isolated samples,
+            # covered patches and dense but unrelated walls earn no extra credit.
+            gap_fraction = float(np.max(np.where(hits>=2,hits/gap_sizes,0.)))
+        score=reward/(cost+5.*repeats)+.09*novelty+.06*gap_fraction
+        options.append((score,goal,gain,visible,distance,cost,wall_views,object_faces,visual_reward,novelty,gap_fraction))
+    diagnostic.update(selection_policy='simple_global',score_version='wall_gap_utility' if close_wall_gaps else 'wall_region_utility',frontier_candidates=len(frontiers),
         surface_candidates=len(inspections),feasible_candidates=len(options),
         reachable_surface_samples=int(available.sum()),observed_surface_samples=int((covered&available).sum()))
     if not options:
         return None,diagnostic
-    score,goal,gain,visible,distance,cost,wall_views,object_faces,visual_reward,novelty=max(options,key=lambda item:item[0])
+    score,goal,gain,visible,distance,cost,wall_views,object_faces,visual_reward,novelty,gap_fraction=max(options,key=lambda item:item[0])
     diagnostic.update(utility=score,expected_unknown_area_m2=gain,
         expected_new_surface_samples=int(visible.sum()),goal_distance_m=distance,
         estimated_seconds=cost,wall_region_novelty=novelty,wall_views=wall_views,object_faces=object_faces,visual_reward=visual_reward,
         goal_surfaces=surfaces[visible].tolist())
+    if close_wall_gaps:
+        diagnostic['wall_gap_fraction'] = gap_fraction
     return goal,diagnostic

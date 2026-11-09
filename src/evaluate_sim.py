@@ -120,6 +120,8 @@ class Evaluation(Node):
             camera_observed_surfaces=self.status.get('camera_observed_surfaces',0),
             rgb_candidate=self.status.get('rgb_candidate'),
             rgb_candidate_activations=self.status.get('rgb_candidate_activations',0),
+            measurement_pose=self.status.get('measurement_pose'),
+            final_measurement=self.status.get('final_measurement'),
             rgb_reacquisitions=self.status.get('rgb_reacquisitions',0),
             rgb_end_reason=self.status.get('rgb_end_reason'),
             planning=self.status.get('planning'),

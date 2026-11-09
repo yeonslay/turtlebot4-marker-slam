@@ -1333,3 +1333,28 @@ def test_wall_novelty_prefers_unobserved_region_without_extra_scheduler(monkeypa
     assert goal==far and diag['wall_region_novelty']>.9
     covered[1]=True
     assert plan_mission_goal(grid,robot,.3,[],[],[],**kwargs)[0]==near
+
+
+def test_wall_gap_reward_prefers_one_view_of_a_reachable_recess(monkeypatch):
+    import core
+    grid = Grid(np.zeros((160,160),dtype=int),.05,(0.,0.,0.))
+    robot = np.array([2.,2.,0.])
+    near = (3.5,2.,0.,'inspect')
+    recess = (5.,2.,0.,'inspect')
+    surfaces = np.array([[4.1,2.,-1.,0.],[6.5,1.3,-1.,0.],
+                         [6.5,2.,-1.,0.],[6.5,2.7,-1.,0.]])
+    covered = np.zeros(len(surfaces),dtype=bool)
+    available = np.ones(len(surfaces),dtype=bool)
+    monkeypatch.setattr(core,'inspection_candidates',lambda *a,**k:
+                        ([near,recess],surfaces,covered,available))
+    monkeypatch.setattr(core,'frontier_candidates',lambda *a,**k:[])
+    monkeypatch.setattr(core,'mapping_gain',lambda *a,**k:0.)
+    monkeypatch.setattr(core,'surface_weights',lambda *a,**k:np.ones(len(surfaces)))
+    monkeypatch.setattr(core,'visible_surface_patches',lambda g,s,p,r:
+                        np.array([True,False,False,False] if p[0]==near[0] else [False,True,True,True]))
+    args = (grid,robot,.3,[],[],[])
+    settings = dict(observed_surfaces=np.empty((0,4)),simple_remaining=600.)
+    assert plan_mission_goal(*args,**settings)[0]==near
+    assert plan_mission_goal(*args,**settings,close_wall_gaps=True)[0]==recess
+    covered[1:3] = True
+    assert plan_mission_goal(*args,**settings,close_wall_gaps=True)[0]==near

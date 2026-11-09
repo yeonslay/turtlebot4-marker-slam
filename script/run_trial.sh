@@ -22,7 +22,20 @@ if [ "${CHECK_MARKER_VISIBILITY:-0}" = 1 ]; then
     cp -r run/marker_visibility "$trial/marker_visibility"
 fi
 docker exec -d osp-jazzy-gpu0 bash -c "bash script/start_mission_sim.sh '/work/$trial/mission.yaml' '/work/$trial/mission_results' > '$trial/mission.log' 2>&1"
-sleep 5
+# A discovered action server may still reject every goal before activation.
+nav_active=false
+for attempt in {1..10}; do
+    if docker exec osp-jazzy-gpu0 bash -c 'source /opt/ros/jazzy/setup.bash && timeout 5 ros2 service call /lifecycle_manager_navigation/is_active std_srvs/srv/Trigger {}' >> "$trial/nav_ready.log" 2>&1 &&
+        grep -q 'success=True' "$trial/nav_ready.log"; then
+        nav_active=true
+        break
+    fi
+    sleep 2
+done
+if [ "$nav_active" != true ]; then
+    echo "Nav2 did not activate; mission not started. See $trial/nav_ready.log and mission.log."
+    exit 1
+fi
 docker exec -d osp-jazzy-gpu0 bash -c "source /opt/ros/jazzy/setup.bash && source run/install/setup.bash && python3 src/evaluate_sim.py --output '$trial' --wall-timeout '$wall_timeout' > '$trial/evaluation.log' 2>&1"
 sleep 5
 started=false
@@ -31,8 +44,11 @@ if python3 -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["setti
     sleep 2
 fi
 for attempt in {1..10}; do
-    docker exec osp-jazzy-gpu0 bash -c 'source /opt/ros/jazzy/setup.bash && timeout 8 ros2 service call /osp/start std_srvs/srv/Trigger {}' > "$trial/start.log" 2>&1
-    if grep -q 'success=True' "$trial/start.log"; then started=true; break; fi
+    if docker exec osp-jazzy-gpu0 bash -c 'source /opt/ros/jazzy/setup.bash && timeout 8 ros2 service call /osp/start std_srvs/srv/Trigger {}' >> "$trial/start.log" 2>&1 &&
+        grep -q 'success=True' "$trial/start.log"; then
+        started=true
+        break
+    fi
     sleep 3
 done
 if [ "$started" != true ]; then cat "$trial/start.log"; exit 1; fi

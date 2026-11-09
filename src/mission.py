@@ -42,14 +42,14 @@ class Mission(Node):
                         duration=600.0,target_count=3,finish_on_all_approached=True,clearance=.30,
                         mission_time_source='steady',
                         sensor_timeout=2.0,map_timeout=15.0,goal_timeout=50.0,
-                        confirmation_hits=5,observation_dwell=2.0,
+                        confirmation_hits=5,observation_dwell=2.0,stable_marker_measurement=False,
                         target_association_radius=.35,
                         blocked_ttl=60.0,visited_ttl=120.0,
                         mapping_weight=.4,mapping_gain_cap=4.0,local_goal_radius=6.0,surface_standoff=1.5,
                         camera_observation_range=2.2,
                         record_transit_views=False,rgb_candidate_approach=False,frontier_first=False,
                         grounded_surface_coverage=False,rgb_reacquire_view=False,rgb_keep_view=False,rgb_edge_step=False,
-                        complete_nearby_object=False,simple_exploration=False,
+                        complete_nearby_object=False,simple_exploration=False,close_wall_gaps=False,
                         face_revisit_scheduler=False,face_revisit_age=90.,face_revisit_quota=3,
                         face_revisit_cost_aware=False,face_revisit_bounded=False,
                         object_face_commitment=False,
@@ -204,6 +204,8 @@ class Mission(Node):
             self.angular_speed = abs(msg.twist.twist.angular.z)
             if self.speed > .03 or self.angular_speed > .05:
                 self.stable_since = None
+                self.measurement_poses = []
+                self.measurement_hold = None
             elif self.stable_since is None:
                 self.stable_since = time.monotonic()
 
@@ -220,7 +222,26 @@ class Mission(Node):
         if self.started is None or self.state in ('FINISHING','FINISHED'):
             return
         # Detect IDs during motion, but fuse metric positions only after settling.
-        if self.stable_since is not None and time.monotonic()-self.stable_since >= .5:
+        settled = self.stable_since is not None and time.monotonic()-self.stable_since >= .5
+        if self.cfg.get('stable_marker_measurement',False):
+            settled = self.measurement_pose_stable(data)
+            completed_before = {r['id'] for r in self.registry.records() if r['confirmed'] and r['approached']}
+            self.measurement_pending = any(d['id'] not in completed_before for d in data['detections'])
+            if (self.measurement_pending
+                    and self.speed<=.03 and self.angular_speed<=.05):
+                if getattr(self,'measurement_hold',None) is None:
+                    self.measurement_hold = data['stamp']
+                self.measurement_seen_stamp = data['stamp']
+        if self.state == 'VERIFY_LAST':
+            self.zero_velocity()
+            if not settled:
+                self.final_registry.tracks.clear()
+            elif data['stamp']>=self.final_measurement['after_stamp'] and not self.pending and self.goal_handle is None:
+                for detection in data['detections']:
+                    if detection['id']==self.final_measurement['id']:
+                        self.final_registry.add(detection['id'],detection['point'],data['stamp'],data['robot'])
+            return
+        if settled:
             for detection in data['detections']:
                 self.registry.add(detection['id'],detection['point'],data['stamp'],data['robot'])
         completed = {r['id'] for r in self.registry.records() if r['confirmed'] and r['approached']}
@@ -269,6 +290,30 @@ class Mission(Node):
             self.cancel_next = 'OBSERVE'
             self.state = 'CANCELING'
             self.cancel_action()
+
+    def measurement_pose_stable(self,data):
+        """Require one second of fresh, stopped map poses at camera timestamps."""
+        stamp = data['stamp']
+        pose = np.asarray([*data['robot'][:2],data.get('robot_yaw',math.nan)])
+        frames = getattr(self,'measurement_poses',[])
+        if (self.stable_since is None or self.speed>.03 or self.angular_speed>.05
+                or time.monotonic()-self.last_odom>.5 or not np.all(np.isfinite(pose))):
+            self.measurement_poses = []
+            return False
+        if frames and stamp<=frames[-1][0]:
+            return False
+        if frames and stamp-frames[-1][0]>.5:
+            frames = []
+        frames = [(s,p) for s,p in frames if stamp-s<=1.5]+[(stamp,pose)]
+        self.measurement_poses = frames
+        positions = np.asarray([p for _,p in frames])
+        translation = float(np.linalg.norm(positions[:,:2]-pose[:2],axis=1).max())
+        angles = positions[:,2]-pose[2]
+        heading = float(np.abs(np.arctan2(np.sin(angles),np.cos(angles))).max())
+        stable = stamp-frames[0][0]>=1.0 and translation<=.02 and heading<=.02
+        self.measurement_diagnostic = dict(stamp=stamp,pose=pose.tolist(),
+            span=stamp-frames[0][0],translation=translation,heading=heading,stable=stable)
+        return stable
 
     def record_camera_coverage(self,data,age,novel):
         # No completed-action or hypothetical full-circle observation credit.
@@ -440,7 +485,7 @@ class Mission(Node):
             return
         self.goal_handle = handle
         handle.get_result_async().add_done_callback(self.result)
-        if self.state in ('CANCELING','FINISHING','FINISHED'):
+        if self.state in ('CANCELING','FINISHING','FINISHED','VERIFY_LAST'):
             self.cancel_action()
 
     def result(self,future):
@@ -449,7 +494,7 @@ class Mission(Node):
         self.action_done(success)
 
     def action_done(self,success):
-        if self.state in ('FINISHING','FINISHED'):
+        if self.state in ('FINISHING','FINISHED','VERIFY_LAST'):
             return
         if self.state == 'CANCELING':
             if self.cancel_next == 'FACE_GOAL':
@@ -550,6 +595,8 @@ class Mission(Node):
     def finish(self,reason):
         if self.state in ('FINISHING','FINISHED'):
             return
+        if self.state=='VERIFY_LAST' and not self.final_measurement['verified']:
+            self.registry.tracks[self.final_measurement['id']].approached = False
         self.state,self.reason = 'FINISHING',reason
         self.ended = time.monotonic()
         self.ended_ros = self.get_clock().now().nanoseconds*1e-9
@@ -595,8 +642,31 @@ class Mission(Node):
                 self.cancel_action()
                 return
         approached = sum(record['confirmed'] and record['approached'] for record in records)
+        if self.state == 'VERIFY_LAST':
+            self.zero_velocity()
+            self.cancel_action()
+            fresh = self.final_registry.records()
+            if fresh and fresh[0]['confirmed'] and fresh[0]['approached']:
+                marker_id = self.final_measurement['id']
+                self.registry.tracks[marker_id] = self.final_registry.tracks[marker_id]
+                self.final_measurement.update(verified=True,after=fresh[0])
+                self.finish('targets_complete')
+            elif self.get_clock().now().nanoseconds/1e9-self.final_measurement['start_stamp']>=15.:
+                self.finish('final_remeasurement_timeout')
+            return
         if self.cfg['finish_on_all_approached'] and approached>=self.cfg['target_count']:
-            self.finish('targets_complete')
+            if self.cfg.get('stable_marker_measurement',False):
+                last = max((r for r in records if r['confirmed'] and r['approached']),key=lambda r:r['last_stamp'])
+                stamp = self.get_clock().now().nanoseconds/1e9
+                self.final_measurement = dict(id=last['id'],before=last,start_stamp=stamp,
+                                             after_stamp=stamp+2.,verified=False)
+                self.final_registry = TargetRegistry(min_hits=self.registry.min_hits,
+                    association_radius=self.registry.association_radius)
+                self.state = 'VERIFY_LAST'
+                self.cancel_action()
+                self.zero_velocity()
+            else:
+                self.finish('targets_complete')
             return
         stationary_timeout = self.cfg['stationary_goal_timeout']
         navigating = self.state=='NAVIGATE' and self.goal_handle is not None and self.action_kind=='navigate'
@@ -659,6 +729,12 @@ class Mission(Node):
             self.zero_velocity()
             return
         if self.state == 'OBSERVE':
+            if self.cfg.get('stable_marker_measurement',False) and getattr(self,'measurement_hold',None) is not None:
+                stamp = self.get_clock().now().nanoseconds/1e9
+                incomplete = getattr(self,'measurement_pending',False)
+                if incomplete and stamp-self.measurement_seen_stamp<.5 and stamp-self.measurement_hold<8.:
+                    self.zero_velocity()
+                    return
             if now >= self.observe_until:
                 if getattr(self,'rgb_active',None) is not None and self.approach_rgb_candidate(now):
                     return
@@ -761,7 +837,8 @@ class Mission(Node):
                                               self.surface_observations.copy() if self.cfg.get('grounded_surface_coverage',False) else None,
                                               self.cfg.get('complete_nearby_object',False),
                                               self.cfg.get('global_object_revisit',False),revisit,commitment,sweep,
-                                              self.cfg['duration']-self.mission_elapsed() if self.cfg.get('simple_exploration',False) else None)
+                                              self.cfg['duration']-self.mission_elapsed() if self.cfg.get('simple_exploration',False) else None,
+                                              self.cfg.get('close_wall_gaps',False))
 
     def mission_elapsed(self):
         if self.started is None:
@@ -782,6 +859,8 @@ class Mission(Node):
                     elapsed=elapsed,remaining=max(0,self.cfg['duration']-elapsed),
                     elapsed_wall=wall_elapsed,time_source=self.cfg.get('mission_time_source','steady'),
                     targets=self.registry.records(),
+                    measurement_pose=getattr(self,'measurement_diagnostic',None),
+                    final_measurement=getattr(self,'final_measurement',None),
                     goal=None if self.goal is None else dict(x=float(self.goal[0]),y=float(self.goal[1]),
                         yaw=float(self.goal[2]),kind=self.goal[3]),
                     observed_views=len(self.inspected),transit_views=len(self.transit_views),planning=self.plan_diagnostic,

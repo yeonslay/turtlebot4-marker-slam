@@ -19,7 +19,7 @@ def mission():
     source = ast.parse(Path(__file__).with_name('mission.py').read_text())
     definition = next(n for n in source.body if isinstance(n,ast.ClassDef) and n.name == 'Mission')
     clock = SimpleNamespace(now=100.0)
-    namespace = dict(Node=object,np=np,json=json,math=math,time=SimpleNamespace(monotonic=lambda:clock.now),
+    namespace = dict(Node=object,TargetRegistry=TargetRegistry,np=np,json=json,math=math,time=SimpleNamespace(monotonic=lambda:clock.now),
         camera_surface_evidence=camera_surface_evidence,observed_surface_mask=observed_surface_mask,
         Spin=SimpleNamespace(Goal=lambda:SimpleNamespace(target_yaw=0.,time_allowance=SimpleNamespace(sec=0))))
     exec(compile(ast.Module(body=[definition],type_ignores=[]),'mission.py','exec'),namespace)
@@ -631,3 +631,76 @@ def test_overdue_plan_revalidates_latest_map_before_motion(mission):
     assert node.state=='EXPLORE' and 'unsafe_navigation' not in node.events
     assert node.plan_diagnostic['rejection_reason']=='latest_map_unreachable'
     assert '_face_revisit_state' not in node.plan_diagnostic
+
+
+def test_map_pose_gate_rejects_drift_motion_stale_and_duplicate_frames(mission):
+    node,clock=mission
+    node.stable_since=99.
+    data=dict(stamp=99.,robot=[0.,0.,0.],robot_yaw=math.pi-.001)
+    assert not node.measurement_pose_stable(data)
+    for stamp in (99.4,99.8,100.):
+        data.update(stamp=stamp,robot_yaw=-math.pi+.001)
+        stable=node.measurement_pose_stable(data)
+    assert stable  # Angle wrapping must not look like a 2*pi jump.
+    assert not node.measurement_pose_stable(data)
+    data.update(stamp=100.1,robot_yaw=.1)
+    assert not node.measurement_pose_stable(data)
+    node.speed=.1;data['stamp']=100.2
+    assert not node.measurement_pose_stable(data) and not node.measurement_poses
+    node.speed=0.;node.last_odom=99.
+    assert not node.measurement_pose_stable(data)
+
+
+def test_marker_hold_waits_even_before_first_metric_sample(mission):
+    node,clock=mission
+    node.cfg['stable_marker_measurement']=True
+    node.state='OBSERVE';node.observe_until=99.;node.stable_since=99.
+    data=dict(stamp=100.,frame='map',robot=[0.,0.,0.],robot_yaw=0.,
+              ids=[7],detections=[dict(id=7,point=[1.,0.,0.])])
+    node.on_observations(SimpleNamespace(data=json.dumps(data)))
+    assert not node.registry.records()
+    node.tick()
+    assert node.state=='OBSERVE'
+    node.get_clock=lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=109_000_000_000))
+    node.tick()
+    assert node.state=='EXPLORE'  # Never hold indefinitely for an unstable pose.
+
+
+def prepare_final_remeasurement(node):
+    node.cfg['stable_marker_measurement']=True
+    node.stable_since=99.
+    for marker_id in (7,15,32):
+        for stamp in (98.,99.,100.):
+            node.registry.add(marker_id,[marker_id/20.,0.],stamp,[0.,0.])
+    node.tick()
+    assert node.state=='VERIFY_LAST'
+
+
+def test_final_measurement_requires_new_frames_and_replaces_old_samples(mission):
+    node,clock=mission
+    prepare_final_remeasurement(node)
+    marker_id=node.final_measurement['id']
+    node.action_done(False)
+    assert node.state=='VERIFY_LAST'
+    for stamp in (100.,100.4,100.8,101.2,101.6,102.,102.2,102.4):
+        node.get_clock=lambda stamp=stamp:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=int(stamp*1e9)))
+        data=dict(stamp=stamp,frame='map',robot=[0.,0.,0.],robot_yaw=0.,ids=[marker_id],
+                  detections=[dict(id=marker_id,point=[.55,0.,0.])])
+        node.on_observations(SimpleNamespace(data=json.dumps(data)))
+        node.tick()
+        if stamp<102.4:
+            assert node.state=='VERIFY_LAST'
+    assert node.state=='FINISHING' and node.reason=='targets_complete'
+    assert node.final_measurement['verified']
+    track=node.registry.tracks[marker_id]
+    assert len(track.samples)==3 and min(s for s,p in track.samples)>=102.
+    assert all(p[0]==.55 for s,p in track.samples)
+
+
+def test_final_measurement_timeout_does_not_report_success(mission):
+    node,clock=mission
+    prepare_final_remeasurement(node)
+    node.get_clock=lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=116_000_000_000))
+    node.tick()
+    assert node.reason=='final_remeasurement_timeout'
+    assert sum(r['approached'] for r in node.registry.records())==2
