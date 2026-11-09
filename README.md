@@ -3,6 +3,9 @@
 Ubuntu 24.04 / ROS 2 Jazzy에서 온라인 SLAM으로 지도를 만들며 ArUco 마커 3개를
 탐지·접근하고 ID·좌표를 저장합니다. 학습 모델이나 사전 정답 지도를 사용하지 않습니다.
 
+처음 사용하는 경우 [clone·빌드](#빌드테스트) → [r32 실기 실행](#실기-실행-r32) 순서로
+진행합니다. 구현 방식은 [현재 탐색 로직](#현재-탐색-로직-r32)에서 확인할 수 있습니다.
+
 ## 구현 구조
 
 - `src/`: 탐색·주행·마커 인식·기록, 환경 생성·실험·평가 및 테스트
@@ -35,6 +38,11 @@ source /opt/ros/jazzy/setup.bash
 mkdir -p run && touch run/COLCON_IGNORE
 colcon --log-base run/log build --base-paths . --build-base run/build --install-base run/install --symlink-install
 source run/install/setup.bash
+```
+
+테스트는 선택 사항입니다. 실제 로봇이 연결되지 않은 별도 ROS 도메인에서 실행합니다.
+
+```bash
 ROS_DOMAIN_ID=86 python3 -m pytest -q
 ```
 
@@ -66,7 +74,7 @@ ros2 launch osp_project mission.launch.py \
   use_sim_time:=false bringup:=true rviz:=true
 ```
 
-같은 ROS 환경을 설정한 두 번째 터미널에서 준비 상태를 확인합니다. 아래 세 명령의 결과가
+같은 프로젝트 루트와 ROS 환경을 설정한 두 번째 터미널에서 준비 상태를 확인합니다. 아래 세 명령의 결과가
 각각 `active [3]`, `success=True`, `state: READY`와 `readiness: null`이면 시작합니다.
 준비가 안 됐다면 상태 메시지를 확인하고 로봇을 정지 상태로 둡니다.
 
@@ -95,6 +103,32 @@ RViz에서 확정된 마커를 지도 위에 확인할 수 있습니다. `run/r3
 `snapshot`이 최종 저장 폴더를 가리킵니다. 그 폴더의 `map.pgm`, `map.yaml`, `markers.csv`가
 지도와 마커 ID·좌표입니다. `markers.csv`의 좌표는 `map` 프레임 기준 미터 단위입니다.
 
+## 현재 탐색 로직 (r32)
+
+로봇은 **주행하면서 지도를 갱신하고, 아직 보지 않은 곳을 고른 뒤, 마커를 발견하면
+접근·측정**합니다. 이 흐름을 마커 세 개에 접근하거나 제한 시간에 도달할 때까지 반복합니다.
+
+| 단계 | 사용하는 방식 | 구현 |
+|---|---|---|
+| 지도 작성 | SLAM Toolbox가 2D 라이다와 오도메트리로 점유 격자 지도와 지도상 로봇 자세를 만듭니다. | [ROS launch](resources/mission.launch.py) |
+| 탐색 목표 선택 | 미지 영역의 경계와 미관측 벽·상자 면을 볼 수 있는 위치를 점수로 비교합니다. 안전하게 도달 가능한 후보를 골라 Nav2에 넘깁니다. | [목표 선택](src/core.py), [미션 제어](src/mission.py) |
+| 주행 | 검증한 Jazzy 설정에서 Nav2의 NavFn이 전역 경로를 만들고 MPPI가 주변 장애물을 고려해 속도 명령을 계산합니다. | [ROS launch](resources/mission.launch.py) |
+| 마커 측정 | OpenCV ArUco Original로 RGB의 ID와 방향을 읽습니다. 카메라 방향과 라이다가 본 부착면을 맞춰 거리를 얻고, ROS 좌표 변환으로 지도상 위치를 계산합니다. | [마커 인식](src/perception.py) |
+| 결과 저장 | 확정된 마커를 RViz에 표시하고 지도와 마커 좌표를 저장합니다. | [기록](src/recorder.py), [저장 형식](src/storage.py) |
+
+r32는 **관측·지도 확장 보상 ÷ 이동·회전·최근 방문 비용 + 벽 구역 가산점**으로 다음
+목표를 고릅니다. 보상에는 카메라가 아직 관측하지 않은 면이 들어가고, 가산점은 이미 본
+벽 구역과 멀리 떨어진 새 벽을 살피도록 돕습니다. 막힌 목표는 잠시 후보에서 제외합니다.
+
+마커 방향만 보이면 안전한 빈 공간으로 짧게 이동해 다시 봅니다. 정지 상태에서 같은 ID의
+일관된 거리·위치 표본이 5개 이상 모이면 좌표를 확정하고, 마커가 실제로 관측되는 상태에서
+1.9m 이내에 들어오면 접근 완료로 기록합니다. 위치 정확도는 관측 당시 SLAM 자세에 영향을
+받습니다.
+
+시뮬레이션에서 고정 배치 B·C·D는 9회 모두 탐지·접근과 저장을 완료했습니다. 새 배치 네
+곳 중 세 곳에서 첫 정상 주행을 완료했고, 남은 한 곳은 주행 정체로 실패한 뒤 같은 설정의
+재실행에서 성공했습니다. 실기 설정은 현장 검증용입니다.
+
 ## 설정 파일
 
 - `mission.yaml`: 기존 기본 설정
@@ -103,6 +137,9 @@ RViz에서 확정된 마커를 지도 위에 확인할 수 있습니다. `run/r3
 - `demo_boxes_walls.yaml`: 벽·상자 마커 실험 환경
 - `demo_simulation.yaml`: 사진·도면 기반 방·책상 환경
 - `experiments.yaml`: 고정 seed별 재현 조건
+
+<details>
+<summary>이전 실험 기록과 Git 관리</summary>
 
 ## r14 재시험 기록 (2026-11-06)
 
@@ -310,3 +347,5 @@ D는43.7초 빨라졌고 최대 오차가32.90→18.98cm로 감소했다. 이번
 로컬162개/Jazzy169개 테스트 통과. 최종 라벨은 `bw_r32_b_wall_utility`, `bw_r32_c_wall_utility`, `bw_r32_d_wall_utility`이다.
 공용 하드웨어 기본 YAML은 그대로이며 각 실험은 `simple_exploration: true`를 사용한다. 옛 r30은 `4cd2761`, r31은 파일럿 소스 스냅샷으로 재현한다.
 자세한 검증은 로컬 `docs/LATEST_RESULTS.md` 및 `run/r32_wall_utility_20261108/REPORT.md`에 기록했다.
+
+</details>
