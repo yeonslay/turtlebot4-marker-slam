@@ -16,7 +16,13 @@ Ubuntu 24.04 / ROS 2 Jazzy에서 온라인 SLAM으로 지도를 만들며 ArUco 
 
 ## 빌드·테스트
 
-ROS 2 Jazzy가 설치된 Ubuntu 24.04에서 실행합니다.
+ROS 2 Jazzy가 설치된 Ubuntu 24.04에서 실행합니다. 새 컴퓨터에서는 저장소에 접근 권한이
+있는 GitHub 계정으로 기본 브랜치 main을 받아 프로젝트 루트로 이동합니다.
+
+```bash
+git clone https://github.com/yeonslay/turtlebot4-marker-slam.git
+cd turtlebot4-marker-slam
+```
 
 ```bash
 sudo apt update
@@ -36,35 +42,74 @@ ROS_DOMAIN_ID=86 python3 -m pytest -q
 프로젝트가 `/work`로 마운트된 컨테이너를 전제로 합니다. 실행은 A6000 GPU 0을
 사용하며, 시뮬레이션 ROS 도메인 85와 테스트 도메인 86을 분리합니다.
 
-## 미션 실행
+## 실기 실행 (r32)
 
-로봇과 PC의 ROS_DOMAIN_ID·RMW·시간 동기화를 맞추고 RGB, camera_info, scan,
-odom 및 TF가 수신되는지 확인합니다. 토픽 이름은 미션 YAML에서 설정합니다.
+`resources/mission_r32_hardware.yaml`은 시뮬레이션에서 검증한 r32 탐색·주행 설정을
+사용하며, 제한 시간 600초는 실기에서 실제 경과 시간으로 계산합니다. 실제 로봇에서의
+센서 연결과 주행 검증은 현장에서 진행합니다.
+
+위 빌드를 마친 뒤 프로젝트 루트에서 실행합니다. 로봇과 PC의 `ROS_DOMAIN_ID`,
+`RMW_IMPLEMENTATION`, 시스템 시간을 맞추고 `ros2 topic list -t`로 `/scan`, `/odom`,
+`/oakd/rgb/preview/image_raw`, `/oakd/rgb/preview/camera_info`를 확인합니다. 로봇의
+카메라·라이다 토픽 이름이 다르면 r32 YAML에서 실제 이름에 맞춥니다. RGB에서 마커가
+보이고 2D 라이다가 마커 부착면을 관측할 수 있어야 합니다.
+
+도크에서 나온 로봇을 지정된 출발 위치에 정지시킵니다. 이 launch가 새 SLAM과 Nav2를
+시작하므로 같은 ROS 도메인에 이미 실행 중인 SLAM·Nav2가 있다면 종료합니다.
 
 ```bash
 source /opt/ros/jazzy/setup.bash
 source run/install/setup.bash
 ros2 launch osp_project mission.launch.py \
-  config:="$PWD/resources/mission_r14_candidate.yaml" \
-  output_directory:="$PWD/run" use_sim_time:=false rviz:=true
+  config:="$PWD/resources/mission_r32_hardware.yaml" \
+  output_directory:="$PWD/run/r32_hardware" \
+  use_sim_time:=false bringup:=true rviz:=true
 ```
 
-시뮬레이션에서는 `use_sim_time:=true`를 사용합니다. `rviz:=true`는 launch를
-실행한 컴퓨터에서 RViz를 엽니다. 원격 서버의 창이 로컬 PC로 자동 전달되지는 않습니다.
-실제 미션 시작 서비스와 준비 상태는 `resources/mission.launch.py`, `src/mission.py`를 참고하세요.
+같은 ROS 환경을 설정한 두 번째 터미널에서 준비 상태를 확인합니다. 아래 세 명령의 결과가
+각각 `active [3]`, `success=True`, `state: READY`와 `readiness: null`이면 시작합니다.
+준비가 안 됐다면 상태 메시지를 확인하고 로봇을 정지 상태로 둡니다.
 
-## 설정과 현재 상태
+```bash
+source /opt/ros/jazzy/setup.bash
+source run/install/setup.bash
+ros2 lifecycle get /slam_toolbox
+ros2 service call /lifecycle_manager_navigation/is_active std_srvs/srv/Trigger '{}'
+ros2 topic echo /osp/status --once --qos-durability transient_local
+```
+
+```bash
+ros2 service call /osp/start std_srvs/srv/Trigger '{}'
+```
+
+마커 3개를 확인·접근하거나 600초가 지나면 자동 종료합니다. 일찍 끝내려면 아래 정지
+서비스를 호출하고, `/osp/status`에서 `FINISHED`와 `stop_confirmed: true`를 확인한 뒤
+launch를 종료합니다. 새 실험은 출발 위치에서 정지한 뒤 launch부터 다시 시작합니다.
+
+```bash
+ros2 service call /osp/stop std_srvs/srv/Trigger '{}'
+ros2 topic echo /osp/status --once --qos-durability transient_local
+```
+
+RViz에서 확정된 마커를 지도 위에 확인할 수 있습니다. `run/r32_hardware/<run_id>/latest.json`의
+`snapshot`이 최종 저장 폴더를 가리킵니다. 그 폴더의 `map.pgm`, `map.yaml`, `markers.csv`가
+지도와 마커 ID·좌표입니다. `markers.csv`의 좌표는 `map` 프레임 기준 미터 단위입니다.
+
+## 설정 파일
 
 - `mission.yaml`: 기존 기본 설정
-- `mission_r14_candidate.yaml`: 최신 r14 후보, 실기 제한은 실제 경과 600초
+- `mission_r32_hardware.yaml`: 위 실기 절차에서 지정하는 r32 설정
+- `mission_r14_candidate.yaml`: 기존 r14 비교용 설정
 - `demo_boxes_walls.yaml`: 벽·상자 마커 실험 환경
 - `demo_simulation.yaml`: 사진·도면 기반 방·책상 환경
 - `experiments.yaml`: 고정 seed별 재현 조건
 
+## r14 재시험 기록 (2026-11-06)
+
 r14의 최초 B/C/D는 모두 성공했지만, 2026-11-06 같은 정책·seed로 재시험한 결과
 B는 600초에 2/3(상자 마커 누락), C는 300.816초에 3/3, D는 240.683초에 3/3입니다.
 세 시험 모두 지도·검출 좌표 저장과 최종 정지는 통과했습니다. B는 상자 근처를 지나도
-마커 부착 면의 정면 관측 범위에 들어가지 못했습니다. 현재 후보는 최종 안정화 버전이 아닙니다.
+마커 부착 면의 정면 관측 범위에 들어가지 못했습니다.
 재현 라벨은 `bw_r14_b_edge_repeat`, `bw_r14_c_repeat_20261106`,
 `bw_r14_d_repeat_20261106`이며, 시간은 시뮬레이션 ROS 시간입니다.
 서버의 `run/HANDOFF_PAUSE`가 있으면 실험 실행이 차단됩니다. 이번 재시험을 위해
