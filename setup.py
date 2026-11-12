@@ -7,7 +7,7 @@ setup(
         ('share/ament_index/resource_index/packages', ['resources/osp_project']),
         ('share/osp_project', ['package.xml', 'README.md']),
         ('share/osp_project/resources', ['resources/mission.yaml', 'resources/mission_r14_candidate.yaml',
-         'resources/mission_r32_hardware.yaml',
+         'resources/mission_r32_hardware.yaml', 'resources/navigate_to_pose_replan.xml',
          'resources/mission.launch.py', 'resources/mission.rviz', 'resources/simulation.launch.py',
          'resources/simulation.yaml', 'resources/demo_simulation.yaml', 'resources/demo_mixed_simulation.yaml',
          'resources/demo_boxes_walls.yaml']),
@@ -22,5 +22,6 @@ setup(
         'recorder = osp_project.recorder:main',
         'generate_sim = osp_project.sim_world:main',
         'origin_anchor = osp_project.origin:main',
+        'depth_obstacles = osp_project.depth_obstacles:main',
     ]},
 )

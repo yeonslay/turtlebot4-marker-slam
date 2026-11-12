@@ -20,6 +20,11 @@ class Recorder(Node):
         self.declare_parameter('output_directory','run')
         self.declare_parameter('snapshot_interval',30.0)
         self.declare_parameter('map_topic','/map')
+        self.declare_parameter('record_drive_evidence',False)
+        self.drive_evidence = None
+        if self.get_parameter('record_drive_evidence').value:
+            from osp_project.drive_evidence import DriveEvidence
+            self.drive_evidence = DriveEvidence(self)
         self.root = Path(self.get_parameter('output_directory').value).expanduser().resolve()
         self.root.mkdir(parents=True,exist_ok=True)
         # Fail at startup, before movement is allowed, if the directory is unwritable.
@@ -63,6 +68,8 @@ class Recorder(Node):
             self.get_logger().info(f'Results: {self.directory}')
         previous_state = None if self.status is None else self.status['state']
         self.status = status
+        if self.drive_evidence is not None:
+            self.drive_evidence.on_status(self.directory,msg,status['state'])
         planning=status.get('planning',{})
         sequence=planning.get('plan_sequence')
         if sequence is not None and sequence!=self.last_plan_sequence:
@@ -114,7 +121,10 @@ class Recorder(Node):
         self.get_logger().info(f'Saved {snapshot}')
 
     def tick(self):
-        self.ready.publish(String(data='ready'))
+        if self.drive_evidence is not None and self.drive_evidence.failed:
+            self.ready.publish(String(data='failed'))
+        elif self.drive_evidence is None or self.drive_evidence.ready():
+            self.ready.publish(String(data='ready'))
         if self.status is not None and self.status['state'] != 'FINISHED':
             if time.monotonic()-self.last_save >= self.get_parameter('snapshot_interval').value:
                 self.save()
@@ -123,6 +133,12 @@ class Recorder(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = Recorder()
-    rclpy.spin(node)
-    node.destroy_node()
-    rclpy.shutdown()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
+        pass
+    finally:
+        if node.drive_evidence is not None:
+            node.drive_evidence.close()
+        node.destroy_node()
+        rclpy.try_shutdown()

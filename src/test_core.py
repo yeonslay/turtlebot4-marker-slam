@@ -9,7 +9,8 @@ import yaml
 
 from core import (Grid, TargetRegistry, choose_goal, inspection_candidates, visible_surfaces,
                   plan_mission_goal, mapping_gain, depth_point, lidar_intersection, transform,
-                  deduplicate_surfaces, exploration_utility, surface_weights, coverage_route)
+                  deduplicate_surfaces, exploration_utility, surface_weights, coverage_route,
+                  detour_waypoint)
 from storage import save_snapshot
 from experiments import fixed_frame_evaluation, target_face_exposure, saved_result_evaluation
 from sim_world import load_scene, scene_grid, randomize_scene, target_hidden, evaluate_map
@@ -144,6 +145,50 @@ def test_frontier_goal_stays_in_reachable_safe_space():
     assert np.isfinite(distance[row,col])
     assert col < 35
     assert cells[row,col] == 0
+
+
+def test_detour_selects_connected_right_space_and_rejects_sealed_side():
+    slam = Grid(np.zeros((41, 41), dtype=int), .05, (-1.025, -1.025, 0.))
+    costmap = Grid(slam.cells.copy(), slam.resolution, slam.origin)
+    robot = np.zeros(3)
+    goal = detour_waypoint(slam, costmap, robot, .30, [], [], .18, 'right')
+    assert goal is not None and goal[1] <= -.15 and goal[3] == 'detour'
+    # Unknown and inscribed costs form a barrier between the robot and an
+    # otherwise empty side. It cannot be used as a path to the far side.
+    costmap.cells[14:19, :20] = -1
+    costmap.cells[14:19, 20:] = 99
+    costmap.cells[19:20, :] = 99
+    alternate = detour_waypoint(slam, costmap, robot, .30, [], [], .18, 'right')
+    assert alternate is not None and alternate[1] > .15
+    costmap.cells[21, :] = 99
+    costmap.cells[20, [19,21]] = 99
+    assert detour_waypoint(slam, costmap, robot, .30, [], [], .18, 'right') is None
+
+
+def test_detour_keeps_the_original_right_side_after_turning():
+    grid = Grid(np.zeros((61, 61), dtype=int), .05, (-1.525, -1.525, 0.))
+    robot = np.array([0., -.4, -math.pi/2])
+    goal = detour_waypoint(grid, grid, robot, .30, [], [], .18, 'right', reference_yaw=0.)
+    assert goal is not None
+    assert goal[1] <= robot[1] - .15
+
+
+def test_simple_policy_uses_connected_nav2_cells_for_marker_approach():
+    slam = Grid(np.zeros((80, 80), dtype=int), .05, (0., 0., 0.))
+    costmap = Grid(slam.cells.copy(), slam.resolution, slam.origin)
+    robot = np.array([1., 2., 0.])
+    records = [dict(confirmed=True, approached=False, x=3.1, y=2.1)]
+    kwargs = dict(simple_remaining=600., allow_detour=False)
+    baseline, _ = plan_mission_goal(slam, robot, .30, records, [], [], **kwargs)
+    assert baseline[3] == 'approach'
+    row, col = costmap.index(*baseline[:2])
+    costmap.cells[row-1:row+2, col-1:col+2] = 99
+    costmap.cells[row, col] = 0
+    alternate, diagnostic = plan_mission_goal(
+        slam, robot, .30, records, [], [], detour_costmap=costmap, **kwargs)
+    assert alternate[3] == 'approach'
+    assert alternate[:2] != baseline[:2]
+    assert diagnostic['nav2_filtered_goal_cells'] > 0
 
 
 def test_approach_goal_faces_target_and_avoids_wall():

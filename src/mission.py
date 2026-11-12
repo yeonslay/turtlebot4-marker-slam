@@ -8,19 +8,20 @@ import numpy as np
 import rclpy
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped, Twist, TwistStamped
+from irobot_create_msgs.msg import HazardDetection, HazardDetectionVector
 from nav2_msgs.action import NavigateToPose, Spin
 from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import LaserScan, PointCloud2
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 
 from osp_project.core import (Grid, TargetRegistry, plan_mission_goal, rotation,
-                              camera_surface_evidence, observed_surface_mask)
+                              camera_surface_evidence, connected_nav_cells, observed_surface_mask)
 
 
 def yaw(q):
@@ -41,7 +42,7 @@ class Mission(Node):
                         cmd_vel_topic='/cmd_vel',stamped_cmd_vel=True,
                         duration=600.0,target_count=3,finish_on_all_approached=True,clearance=.30,
                         mission_time_source='steady',
-                        sensor_timeout=2.0,map_timeout=15.0,goal_timeout=50.0,
+                        sensor_timeout=2.0,recorder_timeout=2.0,max_sensor_future_offset=0.0,map_timeout=15.0,goal_timeout=50.0,
                         confirmation_hits=5,observation_dwell=2.0,
                         target_association_radius=.35,
                         blocked_ttl=60.0,visited_ttl=120.0,
@@ -62,7 +63,12 @@ class Mission(Node):
                         nearby_box_inspection=False,
                         compact_surface_weight=1.0,
                         separate_final_yaw=False,
-                        near_goal_recovery=True,
+                        near_goal_recovery=True,stop_on_no_route=False,no_route_wait=0.0,
+                        nav_goal_position_tolerance=0.0,
+                        require_nav2_lifecycle=False,
+                        frontier_block_radius=.65,
+                        detour_costmap_topic='',detour_limit=0,detour_side='either',stationary_look_limit=0,
+                        depth_obstacle_topic='',hazard_topic='',
                         stationary_goal_timeout=0.0,
                         viewpoint_routing=False,
                         route_commitment=0,
@@ -95,14 +101,32 @@ class Mission(Node):
         self.listener = TransformListener(self.buffer,self)
         self.nav = ActionClient(self,NavigateToPose,'/navigate_to_pose')
         self.spin_action = ActionClient(self,Spin,'/spin')
+        if self.cfg['require_nav2_lifecycle']:
+            self.nav_lifecycle = self.create_client(Trigger,'/lifecycle_manager_navigation/is_active')
+            self.nav_lifecycle_future = None
+            self.last_nav_active = -math.inf
+            self.create_timer(.5,self.poll_nav_lifecycle)
         latched = QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL,
                              reliability=ReliabilityPolicy.RELIABLE)
         self.status_pub = self.create_publisher(String,'/osp/status',latched)
         velocity_type = TwistStamped if self.cfg['stamped_cmd_vel'] else Twist
         self.stop_pub = self.create_publisher(velocity_type,self.cfg['cmd_vel_topic'],10)
         self.create_subscription(OccupancyGrid,self.cfg['map_topic'],self.on_map,latched)
+        self.detour_costmap = None
+        self.detour_costmap_time = -math.inf
+        self.detour_attempts = 0
+        self.detour_reference_yaw = None
+        self.odom_position = None
+        self.look_anchor = None
+        self.stationary_looks = 0
+        if self.cfg['detour_costmap_topic']:
+            self.create_subscription(OccupancyGrid,self.cfg['detour_costmap_topic'],self.on_detour_costmap,latched)
         self.create_subscription(Odometry,self.cfg['odom_topic'],self.on_odom,qos_profile_sensor_data)
         self.create_subscription(LaserScan,self.cfg['scan_topic'],self.on_scan,qos_profile_sensor_data)
+        if self.cfg['depth_obstacle_topic']:
+            self.create_subscription(PointCloud2,self.cfg['depth_obstacle_topic'],self.on_depth_obstacles,qos_profile_sensor_data)
+        if self.cfg['hazard_topic']:
+            self.create_subscription(HazardDetectionVector,self.cfg['hazard_topic'],self.on_hazards,qos_profile_sensor_data)
         self.create_subscription(String,'/osp/observations',self.on_observations,10)
         self.create_subscription(String,'/osp/recorder_ready',self.on_recorder,10)
         self.create_service(Trigger,'/osp/start',self.start)
@@ -110,6 +134,8 @@ class Mission(Node):
         self.state,self.reason = 'READY','waiting_for_start'
         self.grid = None
         self.last_map = self.last_scan = self.last_odom = self.last_camera = self.last_recorder = -math.inf
+        self.last_depth_obstacles = -math.inf
+        self.hardware_hazard = None
         self.speed,self.angular_speed = math.inf,math.inf
         self.stable_since = None
         self.started = None
@@ -148,6 +174,7 @@ class Mission(Node):
         self.stationary_goal_cancellations = 0
         self.scan_free_polygon = None
         self.plan_diagnostic = {}
+        self.last_navigation_result = None
         self.route_tail = []
         self.goal = None
         self.goal_handle = None
@@ -164,6 +191,7 @@ class Mission(Node):
         self.stopped_since = None
         self.run_id = None
         self.last_select = 0.0
+        self.no_route_since = None
         self.planner = ThreadPoolExecutor(max_workers=1)
         self.plan_future = None
         self.create_timer(.1,self.tick)
@@ -175,9 +203,14 @@ class Mission(Node):
             self.map_revision = getattr(self,'map_revision',0)+1
             self.last_map = time.monotonic()
 
+    def on_detour_costmap(self,msg):
+        if msg.header.frame_id == self.cfg['map_frame'] and msg.info.resolution > 0:
+            self.detour_costmap = grid_from_msg(msg)
+            self.detour_costmap_time = time.monotonic()
+
     def stamp_fresh(self,stamp):
         age = (self.get_clock().now()-Time.from_msg(stamp)).nanoseconds/1e9
-        return 0 <= age < self.cfg['sensor_timeout']
+        return -self.cfg['max_sensor_future_offset'] <= age < self.cfg['sensor_timeout']
 
     def on_scan(self,msg):
         ranges = np.asarray(msg.ranges)
@@ -200,6 +233,12 @@ class Mission(Node):
     def on_odom(self,msg):
         if self.stamp_fresh(msg.header.stamp):
             self.last_odom = time.monotonic()
+            if self.cfg['stationary_look_limit']:
+                p = msg.pose.pose.position
+                self.odom_position = np.array([p.x,p.y])
+                if self.look_anchor is not None and np.linalg.norm(self.odom_position-self.look_anchor) >= .20:
+                    self.look_anchor = None
+                    self.stationary_looks = 0
             self.speed = math.hypot(msg.twist.twist.linear.x,msg.twist.twist.linear.y)
             self.angular_speed = abs(msg.twist.twist.angular.z)
             if self.speed > .03 or self.angular_speed > .05:
@@ -210,11 +249,27 @@ class Mission(Node):
     def on_recorder(self,msg):
         if msg.data == 'ready':
             self.last_recorder = time.monotonic()
+        elif msg.data == 'failed':
+            self.last_recorder = -math.inf
+
+    def on_depth_obstacles(self,msg):
+        if msg.width > 0 and msg.header.frame_id and self.stamp_fresh(msg.header.stamp) and self.buffer.can_transform(
+                self.cfg['base_frame'],msg.header.frame_id,Time.from_msg(msg.header.stamp)):
+            self.last_depth_obstacles = time.monotonic()
+
+    def on_hazards(self,msg):
+        if not self.stamp_fresh(msg.header.stamp):
+            return
+        hazards = {HazardDetection.BUMP:'bumper_contact', HazardDetection.CLIFF:'cliff_detected',
+                   HazardDetection.STALL:'wheel_stall', HazardDetection.WHEEL_DROP:'wheel_drop'}
+        self.hardware_hazard = next((hazards[d.type] for d in msg.detections if d.type in hazards),None)
+        if self.hardware_hazard and self.started is not None:
+            self.finish(self.hardware_hazard)
 
     def on_observations(self,msg):
         data = json.loads(msg.data)
         age = self.get_clock().now().nanoseconds/1e9-data['stamp']
-        if data['frame'] != self.cfg['map_frame'] or not 0 <= age < self.cfg['sensor_timeout']:
+        if data['frame'] != self.cfg['map_frame'] or not -self.cfg['max_sensor_future_offset'] <= age < self.cfg['sensor_timeout']:
             return
         self.last_camera = time.monotonic()
         if self.started is None or self.state in ('FINISHING','FINISHED'):
@@ -303,6 +358,17 @@ class Mission(Node):
         p = tf.transform.translation
         return np.array([p.x,p.y,yaw(tf.transform.rotation)])
 
+    def nav2_can_reach(self,start,goal):
+        costmap = self.detour_costmap
+        if costmap is None:
+            return not self.cfg['detour_costmap_topic']
+        cell = costmap.index(*goal[:2])
+        return costmap.inside(*cell) and bool(connected_nav_cells(costmap,start)[cell])
+
+    def look_allowed(self):
+        limit = self.cfg.get('stationary_look_limit',0)
+        return not limit or (self.odom_position is not None and self.stationary_looks < limit)
+
     def approach_rgb_candidate(self,now):
         """Take bounded Nav2 steps on known free space; a bearing is not a map point."""
         marker_id = self.rgb_active
@@ -326,7 +392,8 @@ class Mission(Node):
                 safe,distances = self.grid.reachable(pose[:2],self.cfg['clearance'])
                 r,c = self.grid.index(*view[:2])
                 if (self.grid.inside(r,c) and safe[r,c] and distances[r,c]<=2.0
-                        and self.grid.line_clear(pose[:2],view[:2],allow_unknown=False)):
+                        and self.grid.line_clear(pose[:2],view[:2],allow_unknown=False)
+                        and self.nav2_can_reach(pose,view)):
                     self.rgb_reacquired = True
                     self.rgb_reacquisitions = getattr(self,'rgb_reacquisitions',0)+1
                     self.navigate((*view,'rgb_reacquire'))
@@ -348,6 +415,9 @@ class Mission(Node):
         # A fresh decoded ID already proves visibility, including the image edge.
         # Do not lose it by forcing a centering spin before the first short step.
         if not edge_step and abs(error)>(.55 if keep_view else .18):
+            if not self.look_allowed():
+                self.rgb_end_reason,self.rgb_active = 'stationary_look_limit',None
+                return False
             heading = pose[2]+max(-.15,min(.15,error)) if keep_view else angle
             self.navigate((*pose[:2],heading,'look'))
             return True
@@ -357,7 +427,8 @@ class Mission(Node):
             point = pose[:2]+distance*direction
             r,c = self.grid.index(*point)
             if (self.grid.inside(r,c) and safe[r,c] and np.isfinite(distances[r,c])
-                    and self.grid.line_clear(pose[:2],point,allow_unknown=False)):
+                    and self.grid.line_clear(pose[:2],point,allow_unknown=False)
+                    and self.nav2_can_reach(pose,point)):
                 self.rgb_steps += 1
                 self.rgb_approaches += 1
                 # Preserve the camera heading while translating toward a visible
@@ -373,16 +444,36 @@ class Mission(Node):
         self.rgb_end_reason,self.rgb_active = 'no_safe_step',None
         return False
 
+    def poll_nav_lifecycle(self):
+        if self.nav_lifecycle_future is not None:
+            if not self.nav_lifecycle_future.done():
+                return
+            result = self.nav_lifecycle_future.result()
+            self.last_nav_active = time.monotonic() if result is not None and result.success else -math.inf
+            self.nav_lifecycle_future = None
+        if self.nav_lifecycle.service_is_ready():
+            self.nav_lifecycle_future = self.nav_lifecycle.call_async(Trigger.Request())
+
     def health(self):
         now = time.monotonic()
+        if self.hardware_hazard:
+            return self.hardware_hazard
         if self.grid is None or now-self.last_map > self.cfg['map_timeout']:
             return 'map_missing_or_stale'
         for name,last in [('scan',self.last_scan),('odom',self.last_odom),
-                          ('camera_localization',self.last_camera),('recorder',self.last_recorder)]:
+                          ('camera_localization',self.last_camera)]:
             if now-last > self.cfg['sensor_timeout']:
                 return name+'_missing_or_stale'
+        if now-self.last_recorder > self.cfg['recorder_timeout']:
+            return 'recorder_missing_or_stale'
+        if self.cfg['depth_obstacle_topic'] and now-self.last_depth_obstacles > self.cfg['sensor_timeout']:
+            return 'depth_obstacles_missing_or_stale'
         if self.robot_pose() is None:
             return 'tf_missing_or_stale'
+        if self.cfg['require_nav2_lifecycle'] and now-self.last_nav_active > 2.:
+            return 'nav2_actions_not_ready'
+        if self.cfg['detour_costmap_topic'] and now-self.detour_costmap_time > 3.:
+            return 'nav2_costmap_missing_or_stale'
         if not self.nav.server_is_ready() or not self.spin_action.server_is_ready():
             return 'nav2_actions_not_ready'
         return None
@@ -436,6 +527,10 @@ class Mission(Node):
         self.pending = False
         handle = future.result()
         if not handle.accepted:
+            if self.cfg.get('require_nav2_lifecycle',False) and self.state in ('NAVIGATE','SCAN'):
+                self.state = 'EXPLORE'
+                self.last_select = time.monotonic()
+                return
             self.action_done(False)
             return
         self.goal_handle = handle
@@ -458,6 +553,13 @@ class Mission(Node):
             self.state = self.cancel_next
             self.observe_until = time.monotonic()+self.cfg['observation_dwell']
             return
+        tolerance = self.cfg.get('nav_goal_position_tolerance',0.0)
+        if self.action_kind == 'navigate' and self.goal is not None and tolerance > 0:
+            pose = self.robot_pose()
+            error = None if pose is None else float(np.linalg.norm(np.asarray(self.goal[:2])-pose[:2]))
+            self.last_navigation_result = dict(nav2_succeeded=bool(success),position_error_m=error)
+            success = success and error is not None and error <= tolerance
+            self.last_navigation_result['accepted'] = bool(success)
         if not success:
             if self.goal is not None:
                 self.blocked.append((self.goal[:2],time.monotonic()))
@@ -466,7 +568,10 @@ class Mission(Node):
         elif self.action_kind == 'align':
             self.navigate(self.goal,align=False)
         elif self.action_kind == 'navigate':
-            if self.goal[3] == 'frontier':
+            if self.goal[3] != 'detour':
+                self.detour_attempts = 0
+                self.detour_reference_yaw = None
+            if self.goal[3] in ('frontier','detour'):
                 pose = self.robot_pose()
                 if pose is not None:
                     self.visited.append((pose[:2],time.monotonic()))
@@ -507,7 +612,7 @@ class Mission(Node):
             return
         heading = math.atan2(goal[1]-pose[1],goal[0]-pose[0])-pose[2]
         heading = math.atan2(math.sin(heading),math.cos(heading))
-        if align and np.linalg.norm(np.asarray(goal[:2])-pose[:2]) > .3 and abs(heading) > .7:
+        if align and not self.cfg['stop_on_no_route'] and np.linalg.norm(np.asarray(goal[:2])-pose[:2]) > .3 and abs(heading) > .7:
             self.state = 'SCAN'
             rotation_goal = Spin.Goal()
             rotation_goal.target_yaw = heading
@@ -528,10 +633,14 @@ class Mission(Node):
     def face_goal(self):
         pose = self.robot_pose()
         delta = math.atan2(math.sin(self.goal[2]-pose[2]),math.cos(self.goal[2]-pose[2]))
-        if abs(delta)<.1:
+        if abs(delta)<.1 or not self.look_allowed():
             self.state = 'OBSERVE'
             self.observe_until = time.monotonic()+self.cfg['observation_dwell']
         else:
+            if self.cfg.get('stationary_look_limit',0):
+                if self.look_anchor is None:
+                    self.look_anchor = self.odom_position.copy()
+                self.stationary_looks += 1
             self.state = 'SCAN'
             rotation_goal = Spin.Goal()
             rotation_goal.target_yaw = delta
@@ -689,6 +798,11 @@ class Mission(Node):
                 self.route_tail = self.plan_diagnostic.get('route_tail',self.route_tail)
                 self.plan_future = None
                 self.state = 'EXPLORE'
+                if goal is not None and self.cfg.get('detour_costmap_topic'):
+                    pose = self.robot_pose()
+                    if pose is None or not self.nav2_can_reach(pose,goal):
+                        self.plan_diagnostic['rejection_reason'] = 'latest_nav2_costmap_unreachable'
+                        goal = None
                 if goal is not None and self.plan_diagnostic.get('selection_policy') in ('overdue_face','object_face_commitment','region_sweep'):
                     pose=self.robot_pose()
                     safe,distances=self.grid.reachable(pose[:2],self.cfg['clearance']) if pose is not None else (None,None)
@@ -698,7 +812,16 @@ class Mission(Node):
                         self.plan_diagnostic['rejection_reason']='latest_map_unreachable'
                         return
                 if goal is not None:
+                    if goal[3] == 'detour':
+                        self.detour_attempts += 1
+                        self.detour_reference_yaw = self.plan_diagnostic['detour_reference_yaw']
+                    self.no_route_since = None
                     self.navigate(goal)
+                elif self.cfg['stop_on_no_route']:
+                    if self.no_route_since is None:
+                        self.no_route_since = now
+                    if now-self.no_route_since >= self.cfg['no_route_wait']:
+                        self.finish('no_safe_route')
                 elif not self.visited or now-self.visited[-1][1] > 20:
                     self.begin_spin()
             return
@@ -743,6 +866,7 @@ class Mission(Node):
             self.plan_sequence+=1
             self.planning_revision=self.map_revision
         box_view_interval = self.cfg['box_view_interval'] if approached < self.cfg['target_count'] else 0
+        allow_detour = self.detour_attempts < self.cfg['detour_limit']
         self.plan_future = self.planner.submit(plan_mission_goal,grid,robot,
                                               self.cfg['clearance'],records,
                                               [p for p,_ in self.visited],blocked,list(self.inspected),
@@ -761,7 +885,10 @@ class Mission(Node):
                                               self.surface_observations.copy() if self.cfg.get('grounded_surface_coverage',False) else None,
                                               self.cfg.get('complete_nearby_object',False),
                                               self.cfg.get('global_object_revisit',False),revisit,commitment,sweep,
-                                              self.cfg['duration']-self.mission_elapsed() if self.cfg.get('simple_exploration',False) else None)
+                                              self.cfg['duration']-self.mission_elapsed() if self.cfg.get('simple_exploration',False) else None,
+                                              self.cfg.get('frontier_block_radius',.65),self.detour_costmap,
+                                              self.cfg['detour_side'],allow_detour,self.detour_reference_yaw,
+                                              self.look_allowed())
 
     def mission_elapsed(self):
         if self.started is None:
@@ -793,7 +920,9 @@ class Mission(Node):
                     rgb_end_reason=getattr(self,'rgb_end_reason',None),
                     retired_frontiers=getattr(self,'retired_frontiers',0),
                     translation_stalls=getattr(self,'translation_stalls',0),
+                    stationary_looks=self.stationary_looks,
                     approach_view_samples=len(getattr(self,'approach_views',[])),
+                    last_navigation_result=self.last_navigation_result,
                     readiness=self.health() if self.state == 'READY' else None,
                     stop_confirmed=self.state == 'FINISHED')
         self.status_pub.publish(String(data=json.dumps(data,allow_nan=False)))
@@ -802,6 +931,11 @@ class Mission(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = Mission()
-    rclpy.spin(node)
-    node.destroy_node()
-    rclpy.shutdown()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
+        pass
+    finally:
+        node.planner.shutdown(cancel_futures=True)
+        node.destroy_node()
+        rclpy.try_shutdown()

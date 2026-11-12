@@ -14,6 +14,7 @@ from tf2_ros import Buffer, TransformListener, StaticTransformBroadcaster
 class OriginAnchor(Node):
     def __init__(self):
         super().__init__('origin_anchor')
+        self.max_sensor_future_offset = self.declare_parameter('max_sensor_future_offset',0.0).value
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer,self)
         self.broadcaster = StaticTransformBroadcaster(self)
@@ -40,7 +41,7 @@ class OriginAnchor(Node):
             return
         initial = self.buffer.lookup_transform('odom','base_link',Time())
         age = (self.get_clock().now()-Time.from_msg(initial.header.stamp)).nanoseconds/1e9
-        if not 0 <= age < 1:
+        if not -self.max_sensor_future_offset <= age < 1:
             return
         p,q = initial.transform.translation,initial.transform.rotation
         yaw = math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z))

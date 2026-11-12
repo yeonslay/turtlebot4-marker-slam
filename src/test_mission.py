@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from core import TargetRegistry,Grid,camera_surface_evidence,observed_surface_mask
+from core import TargetRegistry,Grid,camera_surface_evidence,connected_nav_cells,observed_surface_mask
 
 
 @pytest.fixture
@@ -20,13 +20,15 @@ def mission():
     definition = next(n for n in source.body if isinstance(n,ast.ClassDef) and n.name == 'Mission')
     clock = SimpleNamespace(now=100.0)
     namespace = dict(Node=object,np=np,json=json,math=math,time=SimpleNamespace(monotonic=lambda:clock.now),
-        camera_surface_evidence=camera_surface_evidence,observed_surface_mask=observed_surface_mask,
+        camera_surface_evidence=camera_surface_evidence,connected_nav_cells=connected_nav_cells,
+        observed_surface_mask=observed_surface_mask,
         Spin=SimpleNamespace(Goal=lambda:SimpleNamespace(target_yaw=0.,time_allowance=SimpleNamespace(sec=0))))
     exec(compile(ast.Module(body=[definition],type_ignores=[]),'mission.py','exec'),namespace)
     node = namespace['Mission'].__new__(namespace['Mission'])
-    node.cfg = dict(duration=600.,target_count=3,finish_on_all_approached=True,sensor_timeout=2.,goal_timeout=50.,
+    node.cfg = dict(duration=600.,target_count=3,finish_on_all_approached=True,sensor_timeout=2.,max_sensor_future_offset=0.,goal_timeout=50.,
                     observation_dwell=2.,start_origin_tolerance=.3,start_heading_tolerance=.25,map_frame='map',
-                    separate_final_yaw=False,near_goal_recovery=False,stationary_goal_timeout=0.)
+                    separate_final_yaw=False,near_goal_recovery=False,stop_on_no_route=False,no_route_wait=0.,
+                    stationary_goal_timeout=0.,detour_costmap_topic='',stationary_look_limit=0)
     node.state,node.reason = 'NAVIGATE','running'
     node.started = 1.
     node.pending,node.goal_handle,node.cancel_requested = False,None,False
@@ -34,6 +36,11 @@ def mission():
     node.action_timeout = 50.
     node.last_odom,node.speed,node.angular_speed = 100.,0.,0.
     node.stopped_since = None
+    node.no_route_since = None
+    node.detour_costmap = None
+    node.odom_position = None
+    node.look_anchor = None
+    node.stationary_looks = 0
     node.registry = TargetRegistry(min_hits=3)
     node.stable_since = None
     node.get_clock = lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=100_000_000_000))
@@ -211,6 +218,66 @@ def test_failed_navigation_blacklists_goal(mission):
     assert node.blocked[0][0] == (1.,2.)
 
 
+def test_r32_rejects_nav2_success_short_of_requested_position(mission):
+    node,_ = mission
+    node.cfg['nav_goal_position_tolerance'] = .15
+    node.goal = (.34,.15,0.,'frontier')
+    node.robot_pose = lambda:np.array([.12,.13,0.])
+    node.action_done(True)
+    assert node.state == 'EXPLORE'
+    assert not node.visited
+    assert node.blocked[0][0] == (.34,.15)
+    assert node.last_navigation_result == dict(nav2_succeeded=True,
+        position_error_m=pytest.approx(.221,abs=.001),accepted=False)
+
+
+@pytest.mark.parametrize('alternative',[(1.,-2.,0.,'frontier'),None])
+def test_blocked_r32_goal_dispatches_alternative_or_stops(mission,alternative):
+    node,clock = mission
+    node.cfg['stop_on_no_route'] = True
+    node.action_done(False)
+    assert node.blocked == [((1.,2.),clock.now)]
+
+    node.state = 'PLANNING'
+    node.route_tail = []
+    node.plan_future = SimpleNamespace(done=lambda:True,result=lambda:(alternative,{}))
+    node.navigate = lambda goal:node.events.append(('navigate',goal))
+    node.tick()
+
+    if alternative is None:
+        assert node.state == 'FINISHING' and node.reason == 'no_safe_route'
+        assert 'zero' in node.events
+        clock.now += 1
+        node.last_odom = clock.now
+        node.tick()
+        clock.now += 1.1
+        node.last_odom = clock.now
+        node.tick()
+        assert node.state == 'FINISHED'
+    else:
+        assert node.events == [('navigate',alternative)]
+    assert 'spin' not in node.events
+
+
+def test_r32_waits_stationary_for_initial_map_to_offer_route(mission):
+    node,clock = mission
+    node.cfg.update(stop_on_no_route=True,no_route_wait=4.)
+    node.route_tail = []
+    node.navigate = lambda goal:node.events.append(('navigate',goal))
+
+    def complete_plan(goal):
+        node.state = 'PLANNING'
+        node.plan_future = SimpleNamespace(done=lambda:True,result=lambda:(goal,{}))
+        node.tick()
+
+    complete_plan(None)
+    assert node.state == 'EXPLORE' and not node.events
+    clock.now += 2.
+    complete_plan((1.,-2.,0.,'frontier'))
+    assert node.events == [('navigate',(1.,-2.,0.,'frontier'))]
+    assert node.no_route_since is None
+
+
 def test_observation_waits_for_cancellation_result(mission):
     node,_ = mission
     node.state = 'CANCELING'
@@ -338,6 +405,42 @@ def test_look_goal_turns_then_observes_without_marking_a_full_scan(mission):
     assert node.state=='OBSERVE' and not node.inspected
 
 
+def test_hardware_look_budget_requires_odometry_translation_to_reset(mission):
+    node,_ = mission
+    node.cfg['stationary_look_limit'] = 2
+    node.spin_action = object()
+    node.stamp_fresh = lambda _:True
+    node.send_action = lambda client,goal,kind:node.events.append(kind)
+    position = SimpleNamespace(x=0., y=0.)
+    velocity = SimpleNamespace(linear=SimpleNamespace(x=0.,y=0.),angular=SimpleNamespace(z=.4))
+    odom = SimpleNamespace(header=SimpleNamespace(stamp=None),
+                           pose=SimpleNamespace(pose=SimpleNamespace(position=position)),
+                           twist=SimpleNamespace(twist=velocity))
+    node.on_odom(odom)
+    for yaw in (.5, 1.5, 2.5):
+        node.navigate((0.,0.,yaw,'look'))
+    assert node.events == ['look','look']
+    assert not node.look_allowed()
+    position.x = .21
+    node.on_odom(odom)
+    assert node.look_allowed()
+
+
+def test_planning_discards_goal_blocked_in_latest_nav2_costmap(mission):
+    node,_ = mission
+    node.cfg.update(detour_costmap_topic='/global_costmap/costmap',stop_on_no_route=True)
+    cells = np.zeros((80,80),dtype=int)
+    cells[:,45] = 99
+    node.detour_costmap = Grid(cells,.05,(-2.,-2.,0.))
+    node.state = 'PLANNING'
+    node.route_tail = []
+    node.plan_future = SimpleNamespace(done=lambda:True,result=lambda:((.6,0.,0.,'frontier'),{}))
+    node.navigate = lambda goal:pytest.fail('Sent a disconnected goal to Nav2')
+    node.tick()
+    assert node.state == 'FINISHING' and node.reason == 'no_safe_route'
+    assert node.plan_diagnostic['rejection_reason'] == 'latest_nav2_costmap_unreachable'
+
+
 def test_long_goal_uses_its_budget_without_weakening_mission_deadline(mission):
     node,clock = mission
     node.action_started,node.action_timeout = 0.,120.
@@ -404,6 +507,21 @@ def test_rgb_bearing_approach_uses_short_known_free_step(mission):
     assert node.approach_rgb_candidate(clock.now)
     assert np.allclose(goals[0][:2],[.4,0.]) and goals[0][3]=='rgb_approach'
     assert node.rgb_approaches==1 and not node.registry.records()
+
+
+def test_rgb_step_respects_depth_obstacles_in_nav2_costmap(mission):
+    node,clock = mission
+    node.cfg.update(clearance=.30,detour_costmap_topic='/global_costmap/costmap')
+    cells = np.zeros((80,80),dtype=int)
+    node.grid = Grid(cells,.05,(-2.,-2.,0.))
+    costmap = cells.copy()
+    costmap[:,44] = 99
+    node.detour_costmap = Grid(costmap,.05,node.grid.origin)
+    node.rgb_active,node.rgb_steps,node.rgb_until = 7,0,200.
+    node.rgb_candidates = {7:dict(yaw=0.,time=clock.now)}
+    node.navigate = lambda goal:pytest.fail('Sent an RGB step through a Nav2 obstacle')
+    assert not node.approach_rgb_candidate(clock.now)
+    assert node.rgb_end_reason == 'no_safe_step'
 
 
 def test_rgb_bearing_does_not_drive_into_unknown_or_use_stale_candidate(mission):

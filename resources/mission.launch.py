@@ -12,6 +12,27 @@ from launch_ros.parameter_descriptions import ParameterValue
 import yaml
 
 
+NUMERIC_ENV = {'OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'1'}
+
+
+def add_depth_obstacles(nav,topic):
+    # The depth layer can clear its own observations without clearing LiDAR marks.
+    for name in ('local_costmap','global_costmap'):
+        costmap = nav[name][name]['ros__parameters']
+        costmap['plugins'].insert(costmap['plugins'].index('inflation_layer'),'depth_voxel_layer')
+        costmap['depth_voxel_layer'] = dict(
+            plugin='nav2_costmap_2d::VoxelLayer', origin_z=0.0, z_resolution=.04, z_voxels=16,
+            min_obstacle_height=.05, max_obstacle_height=.55, mark_threshold=0,
+            observation_sources='depth',
+            depth=dict(topic=topic,data_type='PointCloud2',marking=True,clearing=True,
+                       min_obstacle_height=.05,max_obstacle_height=.55,
+                       obstacle_max_range=2.5,raytrace_max_range=3.0))
+    monitor = nav['collision_monitor']['ros__parameters']
+    monitor['observation_sources'].append('depth')
+    monitor['depth'] = dict(type='pointcloud',topic=topic,min_height=.05,max_height=.55)
+    monitor['FootprintApproach']['min_points'] = 3
+
+
 def launch_setup(context):
     own = Path(get_package_share_directory('osp_project'))/'resources'
     vendor = Path(get_package_share_directory('turtlebot4_navigation'))
@@ -30,9 +51,18 @@ def launch_setup(context):
     controller.update(vx_max=vx,vx_min=0.0,wz_max=wz,visualize=False)
     # Final yaw is handled by the mission's Spin, after Nav2 releases the goal.
     mission = settings['mission']['ros__parameters']
+    depth_topic = mission.get('depth_obstacle_topic','')
+    if depth_topic:
+        add_depth_obstacles(nav,depth_topic)
+    if mission.get('stop_on_no_route',False):
+        nav['bt_navigator']['ros__parameters']['default_nav_to_pose_bt_xml'] = str(own/'navigate_to_pose_replan.xml')
+        nav['planner_server']['ros__parameters']['GridBased']['allow_unknown'] = False
     if mission.get('separate_final_yaw',False):
         nav['controller_server']['ros__parameters']['general_goal_checker'].update(
             xy_goal_tolerance=.30,yaw_goal_tolerance=3.141592653589793)
+    if mission.get('nav_goal_position_tolerance',0.) > 0:
+        nav['controller_server']['ros__parameters']['general_goal_checker']['xy_goal_tolerance'] = mission['nav_goal_position_tolerance']
+        nav['planner_server']['ros__parameters']['GridBased']['tolerance'] = .06
     for name in ('local_costmap','global_costmap'):
         params = nav[name][name]['ros__parameters']
         params['inflation_layer']['inflation_radius'] = .45
@@ -51,9 +81,9 @@ def launch_setup(context):
     (output/'effective_mission.yaml').write_text(Path(config).read_text(encoding='utf-8'),encoding='utf-8')
     sim = LaunchConfiguration('use_sim_time')
     use_sim = {'use_sim_time':ParameterValue(sim,value_type=bool)}
-    return [
+    nodes = [
         Node(package='osp_project',executable='origin_anchor',name='origin_anchor',output='screen',
-             parameters=[use_sim],condition=IfCondition(LaunchConfiguration('bringup'))),
+             parameters=[config,use_sim],condition=IfCondition(LaunchConfiguration('bringup'))),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(str(vendor/'launch'/'slam.launch.py')),
                                  launch_arguments={'use_sim_time':sim,'sync':'false','params':str(generated_slam)}.items(),
                                  condition=IfCondition(LaunchConfiguration('bringup'))),
@@ -61,14 +91,19 @@ def launch_setup(context):
                                  launch_arguments={'use_sim_time':sim,'params_file':str(generated_nav)}.items(),
                                  condition=IfCondition(LaunchConfiguration('bringup'))),
         Node(package='osp_project',executable='perception',name='perception',output='screen',
-             parameters=[config,use_sim]),
+             parameters=[config,use_sim],additional_env=NUMERIC_ENV),
         Node(package='osp_project',executable='mission',name='mission',output='screen',
-             parameters=[config,use_sim]),
+             parameters=[config,use_sim],additional_env=NUMERIC_ENV),
         Node(package='osp_project',executable='recorder',name='recorder',output='screen',
              parameters=[config,use_sim,{'output_directory':str(output)}]),
         Node(package='rviz2',executable='rviz2',arguments=['-d',str(own/'mission.rviz')],
              parameters=[use_sim],condition=IfCondition(LaunchConfiguration('rviz'))),
     ]
+    if depth_topic:
+        nodes.append(Node(package='osp_project',executable='depth_obstacles',name='depth_obstacles',
+                          output='screen',parameters=[config,use_sim,{'cloud_topic':depth_topic}],
+                          additional_env=NUMERIC_ENV))
+    return nodes
 
 
 def generate_launch_description():

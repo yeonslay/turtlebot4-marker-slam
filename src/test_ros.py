@@ -3,6 +3,7 @@ import json
 import math
 import os
 import time
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -11,6 +12,7 @@ import pytest
 rclpy = pytest.importorskip('rclpy')
 from cv_bridge import CvBridge
 from geometry_msgs.msg import TransformStamped
+from irobot_create_msgs.msg import HazardDetection, HazardDetectionVector
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
@@ -20,16 +22,53 @@ from std_msgs.msg import String
 from tf2_ros.static_transform_broadcaster import StaticTransformBroadcaster
 from tf2_ros import Buffer, TransformListener, TransformBroadcaster
 from rclpy.time import Time
+from rclpy.clock import ClockType
+from rclpy.duration import Duration
 
 from osp_project.perception import Perception, has_white_margin
 from osp_project.mission import Mission
 from osp_project.origin import OriginAnchor
+from osp_project.depth_obstacles import project_depth
 
 
 @pytest.fixture(autouse=True)
 def isolated_ros_domain(monkeypatch):
     # Never inherit the simulator's domain (85) when running tests beside it.
     monkeypatch.setenv('ROS_DOMAIN_ID',os.environ.get('OSP_TEST_ROS_DOMAIN_ID','86'))
+
+
+def test_mission_accepts_sensor_stamps_up_to_configured_future_offset():
+    now_ns = 100_000_000_000
+    now = Time(nanoseconds=now_ns, clock_type=ClockType.ROS_TIME)
+    clock = SimpleNamespace(now=lambda:now)
+    cfg = dict(max_sensor_future_offset=0.1, sensor_timeout=2.0)
+    node = SimpleNamespace(cfg=cfg, get_clock=lambda:clock)
+
+    def fresh(offset_ns):
+        stamp = Time(nanoseconds=now_ns+offset_ns, clock_type=ClockType.ROS_TIME)
+        return Mission.stamp_fresh(node,stamp.to_msg())
+
+    assert fresh(100_000_000)
+    assert not fresh(100_000_001)
+    assert not fresh(-2_000_000_000)
+    cfg['max_sensor_future_offset'] = 0.0
+    assert not fresh(1)
+
+
+def test_depth_projection_rejects_missing_and_out_of_range_pixels():
+    depth = np.array([[0,1000,4000],[500,2000,np.nan]],dtype=np.float32)
+    projection = [2.,0.,1.,0.,0.,2.,0.,0.,0.,0.,1.,0.]
+    assert project_depth(depth,projection,.001,1,.2,3.) == pytest.approx(
+        np.array([[0.,0.,1.],[-.25,.25,.5],[0.,1.,2.]]))
+
+
+def test_bumper_contact_ends_running_mission():
+    stopped = []
+    node = SimpleNamespace(stamp_fresh=lambda stamp:True,started=1.,finish=stopped.append)
+    message = HazardDetectionVector(detections=[HazardDetection(type=HazardDetection.BUMP)])
+    Mission.on_hazards(node,message)
+    assert node.hardware_hazard == 'bumper_contact'
+    assert stopped == ['bumper_contact']
 
 
 @pytest.mark.parametrize('marker_id',[7,15,32,1023])
@@ -95,8 +134,10 @@ def test_start_anchor_removes_existing_odometry_offset():
     assert [p.x,p.y,q.z,q.w] == pytest.approx([0.,0.,0.,1.],abs=1e-6)
 
 
-def test_actual_perception_with_ros_images_scan_and_tf():
-    rclpy.init()
+@pytest.mark.parametrize('delayed_tf',[False,True])
+def test_actual_perception_with_ros_images_scan_and_tf(delayed_tf):
+    args = ['--ros-args','-p','max_sensor_future_offset:=0.1'] if delayed_tf else []
+    rclpy.init(args=args)
     detector = Perception()
     source = Node('osp_test_sensor_source')
     executor = SingleThreadedExecutor()
@@ -117,7 +158,11 @@ def test_actual_perception_with_ros_images_scan_and_tf():
         tf.header.stamp = source.get_clock().now().to_msg()
         tf.transform.rotation.x,tf.transform.rotation.y,tf.transform.rotation.z,tf.transform.rotation.w = q
         transforms.append(tf)
-    broadcaster.sendTransform(transforms)
+    if delayed_tf:
+        dynamic_broadcaster = TransformBroadcaster(source)
+        broadcaster.sendTransform(transforms[1:])
+    else:
+        broadcaster.sendTransform(transforms)
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_ARUCO_ORIGINAL)
     marker = (cv2.aruco.generateImageMarker(dictionary,7,100)
               if hasattr(cv2.aruco,'generateImageMarker') else cv2.aruco.drawMarker(dictionary,7,100))
@@ -139,11 +184,19 @@ def test_actual_perception_with_ros_images_scan_and_tf():
     deadline = time.monotonic()+10
     observations = []
     while time.monotonic() < deadline:
-        stamp = source.get_clock().now().to_msg()
+        stamp = source.get_clock().now()
+        if delayed_tf:
+            stamp += Duration(seconds=.06)
+        stamp = stamp.to_msg()
         image.header.stamp = info.header.stamp = scan.header.stamp = stamp
         info_pub.publish(info)
         image_pub.publish(image)
         scan_pub.publish(scan)
+        if delayed_tf:
+            for _ in range(8):
+                executor.spin_once(timeout_sec=.005)
+            transforms[0].header.stamp = stamp
+            dynamic_broadcaster.sendTransform(transforms[0])
         for _ in range(10):
             executor.spin_once(timeout_sec=.01)
         observations = [d for msg in received for d in json.loads(msg.data)['detections']]

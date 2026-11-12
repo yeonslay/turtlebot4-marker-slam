@@ -50,7 +50,7 @@ class Perception(Node):
                         localization_mode='lidar', rgb_rectified=False,
                         depth_alignment_verified=False,
                         base_frame='base_link', map_frame='map',
-                        sync_slop=.08, max_sensor_age=.5, max_processing_hz=8.0,
+                        sync_slop=.08, max_sensor_age=.5, max_sensor_future_offset=0.0, max_processing_hz=8.0,
                         min_depth=.25, max_depth=5.0)
         for key,value in defaults.items():
             self.declare_parameter(key,value)
@@ -64,6 +64,9 @@ class Perception(Node):
         self.listener = TransformListener(self.buffer,self)
         self.info = None
         self.last_processed = 0.0
+        self.pending_pair = None
+        if self.cfg['max_sensor_future_offset'] > 0:
+            self.create_timer(.02,self.retry_pair)
         self.publisher = self.create_publisher(String,'/osp/observations',10)
         self.create_subscription(CameraInfo,self.cfg['camera_info_topic'],self.on_info,qos_profile_sensor_data)
         self.rgb = message_filters.Subscriber(self,Image,self.cfg['rgb_topic'],qos_profile=qos_profile_sensor_data)
@@ -88,15 +91,28 @@ class Perception(Node):
             return None
         return tf_parts(self.buffer.lookup_transform(target,source,when))
 
+    def retry_pair(self):
+        if self.pending_pair is not None:
+            rgb,ranger = self.pending_pair
+            self.pending_pair = None
+            self.on_pair(rgb,ranger)
+
     def on_pair(self,rgb,ranger):
         now = time.monotonic()
-        if now-self.last_processed < 1/self.cfg['max_processing_hz']:
+        if self.pending_pair is not None or now-self.last_processed < 1/self.cfg['max_processing_hz']:
             return
-        self.last_processed = now
         stamp = Time.from_msg(rgb.header.stamp)
         age = (self.get_clock().now()-stamp).nanoseconds/1e9
-        if not 0 <= age <= self.cfg['max_sensor_age'] or self.info is None:
+        future_offset = self.cfg['max_sensor_future_offset']
+        if not -future_offset <= age <= self.cfg['max_sensor_age'] or self.info is None:
             return
+        base_to_map = self.lookup(self.cfg['map_frame'],self.cfg['base_frame'],rgb.header.stamp)
+        if base_to_map is None:
+            # TF can arrive after the image. Retry this pair until its age limit.
+            if future_offset > 0:
+                self.pending_pair = rgb,ranger
+            return
+        self.last_processed = now
         if (self.info.width,self.info.height) != (rgb.width,rgb.height):
             return
         if self.info.header.frame_id != rgb.header.frame_id:
@@ -120,8 +136,7 @@ class Perception(Node):
             corners = [corners[i] for i in accepted]
             ids = ids[accepted]
         sensor_to_base = self.lookup(self.cfg['base_frame'],rgb.header.frame_id,rgb.header.stamp)
-        base_to_map = self.lookup(self.cfg['map_frame'],self.cfg['base_frame'],rgb.header.stamp)
-        if sensor_to_base is None or base_to_map is None:
+        if sensor_to_base is None:
             return
         bearings = []
         for marker_id,polygon in rgb_candidates:
@@ -198,6 +213,10 @@ class Perception(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = Perception()
-    rclpy.spin(node)
-    node.destroy_node()
-    rclpy.shutdown()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()

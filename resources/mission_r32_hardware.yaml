@@ -1,5 +1,13 @@
 # r32 hardware preset (2128e87). Launch with use_sim_time:=false.
 # Verify sensor topics and TF against the actual TurtleBot4 before starting.
+origin_anchor:
+  ros__parameters:
+    max_sensor_future_offset: 0.1
+depth_obstacles:
+  ros__parameters:
+    image_topic: /oakd/stereo/image_raw
+    camera_info_topic: /oakd/stereo/camera_info
+    filter_floor: true
 perception:
   ros__parameters:
     rgb_topic: /oakd/rgb/preview/image_raw
@@ -12,6 +20,7 @@ perception:
     max_processing_hz: 8.0
     sync_slop: 0.08
     max_sensor_age: 0.5
+    max_sensor_future_offset: 0.1
     min_depth: 0.25
     max_depth: 5.0
     base_frame: base_link
@@ -33,6 +42,8 @@ mission:
     finish_on_all_approached: true
     clearance: 0.3
     sensor_timeout: 2.0
+    recorder_timeout: 4.0
+    max_sensor_future_offset: 0.1
     map_timeout: 15.0
     goal_timeout: 50.0
     confirmation_hits: 5
@@ -57,7 +68,18 @@ mission:
     nearby_box_inspection: false
     compact_surface_weight: 1.0
     separate_final_yaw: false
-    near_goal_recovery: true
+    near_goal_recovery: false
+    stop_on_no_route: true
+    no_route_wait: 4.0
+    nav_goal_position_tolerance: 0.15
+    require_nav2_lifecycle: true
+    frontier_block_radius: 0.18
+    detour_costmap_topic: /global_costmap/costmap
+    detour_limit: 3
+    detour_side: right
+    stationary_look_limit: 2
+    depth_obstacle_topic: /osp/depth_obstacles
+    hazard_topic: /hazard_detection
     stationary_goal_timeout: 0.0
     viewpoint_routing: false
     route_commitment: 0
@@ -83,6 +105,7 @@ recorder:
     output_directory: run
     snapshot_interval: 30.0
     map_topic: /map
+    record_drive_evidence: true
 navigation_tuning:
   ros__parameters:
     max_linear_speed: 0.25

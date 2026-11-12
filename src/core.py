@@ -420,6 +420,8 @@ def inspection_candidates(grid,robot,clearance,inspected=(),blocked=(),reachabil
                           standoff=1.5,max_range=2.2,paired_box_views=False,box_groups=None,transit_views=(),include_thin=False,
                           observed_surfaces=None):
     safe,distances = grid.reachable(robot,clearance) if reachability is None else reachability
+    row,col = grid.index(*robot[:2])
+    can_turn_here = grid.inside(row,col) and safe[row,col]
     box_faces = [] if paired_box_views or box_groups is not None else None
     surfaces = surface_samples(grid,box_faces,include_thin)
     compact = np.zeros(len(surfaces),dtype=bool)
@@ -468,7 +470,7 @@ def inspection_candidates(grid,robot,clearance,inspected=(),blocked=(),reachabil
         # retry after other viewpoints instead of permanently retiring it.
         repeated_look = any(p[2] is not None and np.linalg.norm(np.asarray(robot[:2])-p[:2])<.25 and
             abs(math.atan2(math.sin(bearing-p[2]),math.cos(bearing-p[2])))<.2 for p in inspected[-8:])
-        if not covered[i] and not repeated_look and not any(np.linalg.norm(np.asarray(robot[:2])-p)<.4 for p in blocked):
+        if can_turn_here and not covered[i] and not repeated_look and not any(np.linalg.norm(np.asarray(robot[:2])-p)<.4 for p in blocked):
             if visibility(grid,surfaces[i:i+1],look[:3],max_range)[0]:
                 available[i] = True
                 candidates.append(look)
@@ -482,7 +484,93 @@ def inspection_candidates(grid,robot,clearance,inspected=(),blocked=(),reachabil
     return candidates,surfaces,covered,available
 
 
-def frontier_candidates(grid,robot,reachability,blocked):
+def nav_traversable(costmap):
+    # Nav2's OccupancyGrid encoding uses 99 for inscribed and 100 for lethal.
+    return (costmap.cells >= 0) & (costmap.cells < 99)
+
+
+def connected_nav_cells(costmap, robot):
+    start = costmap.index(*robot[:2])
+    traversable = nav_traversable(costmap)
+    if not costmap.inside(*start) or not traversable[start]:
+        return np.zeros_like(traversable)
+    components, _ = ndimage.label(traversable)
+    return components == components[start]
+
+
+def nav_goal_reachability(grid, costmap, robot, reachability):
+    """Keep SLAM goal cells that connect to the robot in Nav2's costmap."""
+    safe, distances = reachability
+    permitted = np.zeros_like(safe)
+    connected = connected_nav_cells(costmap, robot)
+    for row, col in zip(*np.nonzero(safe & np.isfinite(distances))):
+        cell = costmap.index(*grid.world(row, col))
+        if costmap.inside(*cell) and connected[cell]:
+            permitted[row, col] = True
+    return permitted, distances
+
+
+def detour_waypoint(grid, costmap, robot, clearance, visited, blocked, blocked_radius,
+                    side='either', reference_yaw=None):
+    """Pick a short, reachable staging point outside the failed goal area."""
+    start = costmap.index(*robot[:2])
+    slam_start = grid.index(*robot[:2])
+    if (not costmap.inside(*start) or not grid.inside(*slam_start)
+            or not 0 <= grid.cells[slam_start] <= 25):
+        return None
+    traversable = nav_traversable(costmap)
+    if not traversable[start]:
+        return None
+    # Use Nav2's footprint exclusion for the short departure, then require
+    # the normal clearance from occupied and unknown cells at the waypoint.
+    clear = ndimage.distance_transform_edt(np.pad(
+        (costmap.cells >= 0) & (costmap.cells < 100), 1))[1:-1, 1:-1] * costmap.resolution
+    max_steps = int(1.6 / costmap.resolution)
+    queue = deque([(start, 0)])
+    seen = {start}
+    best, best_rank = None, None
+    reference_yaw = robot[2] if reference_yaw is None else reference_yaw
+    while queue:
+        (row, col), steps = queue.popleft()
+        if steps < max_steps:
+            for cell in ((row-1,col),(row+1,col),(row,col-1),(row,col+1)):
+                if cell in seen or not costmap.inside(*cell) or not traversable[cell]:
+                    continue
+                seen.add(cell)
+                slam_cell = grid.index(*costmap.world(*cell))
+                if not grid.inside(*slam_cell) or grid.cells[slam_cell] > 25:
+                    continue
+                queue.append((cell, steps + 1))
+        if clear[row, col] < clearance:
+            continue
+        point = costmap.world(row, col)
+        dx, dy = point - robot[:2]
+        distance = math.hypot(dx, dy)
+        if not .25 <= distance <= .85:
+            continue
+        r, c = grid.index(*point)
+        if not grid.inside(r, c) or not 0 <= grid.cells[r, c] <= 25:
+            continue
+        if any(np.linalg.norm(point - previous) < .25 for previous in visited):
+            continue
+        if any(np.linalg.norm(point - failed) <= blocked_radius for failed in blocked):
+            continue
+        # Favor room to continue exploring, with a mild preference for lateral
+        # moves and for cells with lower inflation cost in Nav2.
+        heading = math.atan2(dy, dx)
+        lateral = math.sin(heading - reference_yaw)
+        preferred = ((side == 'right' and lateral * distance <= -.15)
+                     or (side == 'left' and lateral * distance >= .15))
+        forward = math.cos(heading - reference_yaw)
+        score = (distance + .15 * abs(lateral) + .1 * forward
+                 - .004 * costmap.cells[row, col] - .15 * steps * costmap.resolution)
+        rank = (preferred, score)
+        if best_rank is None or rank > best_rank:
+            best, best_rank = (*point, heading, 'detour'), rank
+    return best
+
+
+def frontier_candidates(grid,robot,reachability,blocked,blocked_radius=.65):
     safe,distances = reachability
     free = (grid.cells >= 0) & (grid.cells <= 25)
     frontier = free & ndimage.binary_dilation(grid.cells < 0)
@@ -502,7 +590,7 @@ def frontier_candidates(grid,robot,reachability,blocked):
     points = np.array([grid.world(r,c) for r,c in zip(rr,cc)])
     valid = distances[rr,cc] >= .4
     for point in blocked:
-        valid &= np.linalg.norm(points-point,axis=1) > .65
+        valid &= np.linalg.norm(points-point,axis=1) > blocked_radius
     goals = []
     for label in range(int(groups.max())+1):
         group = groups == label
@@ -897,12 +985,19 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
                       paired_box_views=False,box_view_interval=0,avoid_box_backtracking=False,transit_views=(),
                       nearby_box_inspection=False,frontier_first=False,opportunistic_box_range=0.,frontier_min_gain=.5,
                       object_completion_range=0.,confirmed_box_discount=1.,approach_views=(),observed_surfaces=None,
-                      complete_nearby_object=False,global_object_revisit=False,face_revisit=None,object_commitment=None,region_sweep=None,simple_remaining=None):
+                      complete_nearby_object=False,global_object_revisit=False,face_revisit=None,object_commitment=None,region_sweep=None,simple_remaining=None,
+                      frontier_block_radius=.65,detour_costmap=None,detour_side='either',
+                      allow_detour=True,detour_reference_yaw=None,allow_look=True):
     visibility = visible_surfaces if observed_surfaces is None else visible_surface_patches
     reachability = grid.reachable(robot[:2],clearance)
     r,c = grid.index(*robot[:2])
     diagnostic = dict(reachable_cells=int(np.isfinite(reachability[1]).sum()),
         start_meets_clearance=bool(reachability[0][r,c]) if grid.inside(r,c) else False)
+    if simple_remaining is not None and detour_costmap is not None:
+        slam_goals = np.count_nonzero(reachability[0] & np.isfinite(reachability[1]))
+        reachability = nav_goal_reachability(grid,detour_costmap,robot,reachability)
+        diagnostic['nav2_reachable_goal_cells'] = int(reachability[0].sum())
+        diagnostic['nav2_filtered_goal_cells'] = int(slam_goals - reachability[0].sum())
     for record in sorted(records,key=lambda r:not r['confirmed']):
         if not (record['confirmed'] and record['approached']):
             goal = choose_goal(grid,robot[:2],clearance,blocked=blocked,
@@ -911,10 +1006,18 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
             if goal is not None:
                 return goal,diagnostic
     if simple_remaining is not None:
-        return plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
+        goal,diagnostic = plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
             reachability,standoff,max_range,transit_views,observed_surfaces,
-            mapping_weight,gain_cap,simple_remaining,diagnostic)
-    frontiers = frontier_candidates(grid,robot[:2],reachability,blocked)
+            mapping_weight,gain_cap,simple_remaining,diagnostic,frontier_block_radius,allow_look)
+        if goal is None and allow_detour and detour_costmap is not None and simple_remaining >= 20.:
+            reference_yaw = robot[2] if detour_reference_yaw is None else detour_reference_yaw
+            goal = detour_waypoint(grid,detour_costmap,robot,clearance,visited,blocked,
+                                   frontier_block_radius,detour_side,reference_yaw)
+            if goal is not None:
+                diagnostic['selection_policy'] = 'detour_waypoint'
+                diagnostic['detour_reference_yaw'] = float(reference_yaw)
+        return goal,diagnostic
+    frontiers = frontier_candidates(grid,robot[:2],reachability,blocked,frontier_block_radius)
     opportunistic = None
     if opportunistic_box_range>0:
         groups = []
@@ -1229,12 +1332,12 @@ class TargetRegistry:
 
 def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
                             reachability,standoff,max_range,transit_views,observed_surfaces,
-                            mapping_weight,gain_cap,remaining,diagnostic):
+                            mapping_weight,gain_cap,remaining,diagnostic,frontier_block_radius=.65,allow_look=True):
     """One global ranking; only actual camera evidence retires surface patches."""
     inspections,surfaces,covered,available=inspection_candidates(
         grid,robot[:2],clearance,inspected,blocked,reachability,standoff,max_range,
         paired_box_views=True,transit_views=transit_views,observed_surfaces=observed_surfaces)
-    frontiers=frontier_candidates(grid,robot[:2],reachability,blocked)
+    frontiers=frontier_candidates(grid,robot[:2],reachability,blocked,frontier_block_radius)
     occluders=ndimage.binary_dilation(grid.cells>=65)
     compact=surface_weights(grid,surfaces,3.,oriented=True)>1.
     # Spatial novelty is measured against camera-covered wall patches, not
@@ -1247,6 +1350,8 @@ def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
         wall_novelty=np.minimum(separation.min(axis=1),3.)/3.
     options=[]
     for goal in inspections+frontiers:
+        if goal[3] == 'look' and not allow_look:
+            continue
         r,c=grid.index(*goal[:2])
         distance=float(reachability[1][r,c])
         bearing=math.atan2(goal[1]-robot[1],goal[0]-robot[0]) if distance>.1 else goal[2]
