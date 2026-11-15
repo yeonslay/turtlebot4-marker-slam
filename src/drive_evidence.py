@@ -32,13 +32,16 @@ STREAMS = {
     '/tf': ('tf2_msgs/msg/TFMessage', 0),
 }
 LATCHED = {'/map', '/global_costmap/costmap', '/local_costmap/costmap'}
-REQUIRED = {'/oakd/rgb/preview/image_raw', '/oakd/stereo/image_raw',
-            '/osp/depth_obstacles', '/scan', '/odom'}
+REQUIRED = {'/oakd/rgb/preview/image_raw', '/scan', '/odom'}
+DEPTH_REQUIRED = {'/oakd/stereo/image_raw', '/osp/depth_obstacles'}
 
 
 class DriveEvidence:
-    def __init__(self, node):
+    def __init__(self, node, require_depth=True):
         self.node = node
+        # Depth is recorded whenever it is published, but it only gates the
+        # start when the mission actually navigates with the depth layer.
+        self.required = REQUIRED | DEPTH_REQUIRED if require_depth else REQUIRED
         self.writer = None
         self.failed = False
         self.last_sample = {}
@@ -63,7 +66,7 @@ class DriveEvidence:
 
         def receive(data):
             now = time.monotonic()
-            if topic in REQUIRED:
+            if topic in self.required:
                 self.last_received[topic] = now
             if topic in LATCHED:
                 self.latest_maps[topic] = data
@@ -79,7 +82,7 @@ class DriveEvidence:
     def ready(self):
         now = time.monotonic()
         return not self.failed and all(now - self.last_received.get(topic, -float('inf')) < 2.
-                                       for topic in REQUIRED)
+                                       for topic in self.required)
 
     def write(self, topic, data):
         if self.writer is None:

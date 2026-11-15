@@ -7921,3 +7921,96 @@ trials:
     mission:
       mission_time_source: ros
     navigation: {}
+
+  # Same preset without the depth obstacle stream (LiDAR-only navigation), and
+  # with a noisy depth stress model. See script/sim_depth_relay.py.
+  bw_r32hw_b_nodepth:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 4102
+    wall_marker_count: 2
+    wall_timeout: 1900
+    mission:
+      mission_time_source: ros
+      depth_obstacle_topic: ''
+    navigation: {}
+  bw_r32hw_b_noisydepth:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 4102
+    wall_marker_count: 2
+    depth_relay: noisy
+    wall_timeout: 1900
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  bw_r32hw_c_nodepth:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 4103
+    wall_marker_count: 0
+    wall_timeout: 1900
+    mission:
+      mission_time_source: ros
+      depth_obstacle_topic: ''
+    navigation: {}
+  bw_r32hw_c_noisydepth:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 4103
+    wall_marker_count: 0
+    depth_relay: noisy
+    wall_timeout: 1900
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  bw_r32hw_d_nodepth:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 4104
+    wall_marker_count: 1
+    wall_timeout: 1900
+    mission:
+      mission_time_source: ros
+      depth_obstacle_topic: ''
+    navigation: {}
+  bw_r32hw_d_noisydepth:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 4104
+    wall_marker_count: 1
+    depth_relay: noisy
+    wall_timeout: 1900
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  bw_r32hw_b_depth_rangenoise:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 4102
+    wall_marker_count: 2
+    depth_relay: "--range-noise 0.015"
+    wall_timeout: 1900
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  bw_r32hw_b_depth_outliers_003:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 4102
+    wall_marker_count: 2
+    depth_relay: "--outliers 0.003"
+    wall_timeout: 1900
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  bw_r32hw_b_depth_outliers_0003:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 4102
+    wall_marker_count: 2
+    depth_relay: "--outliers 0.0003"
+    wall_timeout: 1900
+    mission:
+      mission_time_source: ros
+    navigation: {}

@@ -23,7 +23,8 @@ if [ "${CHECK_MARKER_VISIBILITY:-0}" = 1 ]; then
 fi
 if python3 -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["settings"].get("depth_relay",False))' "$trial/manifest.json"; then
     # Hardware presets read /oakd/stereo/*; the simulator publishes depth elsewhere.
-    docker exec -d osp-jazzy-gpu0 bash -c "source /opt/ros/jazzy/setup.bash && python3 script/sim_depth_relay.py > '$trial/depth_relay.log' 2>&1"
+    relay_args=$(python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))["settings"]["depth_relay"]; print("--noise" if v=="noisy" else v if isinstance(v,str) and v.startswith("--") else "")' "$trial/manifest.json")
+    docker exec -d osp-jazzy-gpu0 bash -c "source /opt/ros/jazzy/setup.bash && python3 script/sim_depth_relay.py $relay_args > '$trial/depth_relay.log' 2>&1"
 fi
 docker exec -d osp-jazzy-gpu0 bash -c "bash script/start_mission_sim.sh '/work/$trial/mission.yaml' '/work/$trial/mission_results' > '$trial/mission.log' 2>&1"
 sleep 5

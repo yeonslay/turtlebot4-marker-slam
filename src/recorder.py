@@ -21,10 +21,11 @@ class Recorder(Node):
         self.declare_parameter('snapshot_interval',30.0)
         self.declare_parameter('map_topic','/map')
         self.declare_parameter('record_drive_evidence',False)
+        self.declare_parameter('require_depth_evidence',True)
         self.drive_evidence = None
         if self.get_parameter('record_drive_evidence').value:
             from osp_project.drive_evidence import DriveEvidence
-            self.drive_evidence = DriveEvidence(self)
+            self.drive_evidence = DriveEvidence(self,self.get_parameter('require_depth_evidence').value)
         self.root = Path(self.get_parameter('output_directory').value).expanduser().resolve()
         self.root.mkdir(parents=True,exist_ok=True)
         # Fail at startup, before movement is allowed, if the directory is unwritable.

@@ -95,7 +95,8 @@ def launch_setup(context):
         Node(package='osp_project',executable='mission',name='mission',output='screen',
              parameters=[config,use_sim],additional_env=NUMERIC_ENV),
         Node(package='osp_project',executable='recorder',name='recorder',output='screen',
-             parameters=[config,use_sim,{'output_directory':str(output)}]),
+             parameters=[config,use_sim,{'output_directory':str(output),
+                         'require_depth_evidence':bool(depth_topic)}]),
         Node(package='rviz2',executable='rviz2',arguments=['-d',str(own/'mission.rviz')],
              parameters=[use_sim],condition=IfCondition(LaunchConfiguration('rviz'))),
     ]
