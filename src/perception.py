@@ -15,7 +15,7 @@ from sensor_msgs.msg import CameraInfo, Image, LaserScan
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
-from osp_project.core import depth_point, lidar_intersection, rotation, transform
+from osp_project.core import MARKER_MIN_EDGE_PX, depth_point, lidar_intersection, rotation, transform
 
 
 def tf_parts(tf):
@@ -23,7 +23,7 @@ def tf_parts(tf):
     return [t.x,t.y,t.z], [q.x,q.y,q.z,q.w]
 
 
-def has_white_margin(image,polygon,min_edge=14):
+def has_white_margin(image,polygon,min_edge=MARKER_MIN_EDGE_PX):
     """Require a visible light paper margin around all four black marker edges."""
     polygon = np.asarray(polygon,dtype=np.float32).reshape(4,2)
     if np.min(np.linalg.norm(polygon-np.roll(polygon,1,axis=0),axis=1)) < min_edge:
@@ -204,7 +204,8 @@ class Perception(Node):
                 detections.append(dict(id=int(marker_id),point=mapped.tolist()))
         payload = dict(stamp=stamp.nanoseconds/1e9,frame=self.cfg['map_frame'],
                        robot=base_to_map[0],ids=[] if ids is None else ids.flatten().tolist(),
-                       detections=detections,bearings=bearings,mode=self.cfg['localization_mode'])
+                       detections=detections,bearings=bearings,mode=self.cfg['localization_mode'],
+                       fx=float(k[0,0]))
         heading = rotation(base_to_map[1])[:,0]
         payload['robot_yaw'] = float(np.arctan2(heading[1],heading[0]))
         self.publisher.publish(String(data=json.dumps(payload,allow_nan=False)))

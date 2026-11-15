@@ -102,8 +102,9 @@ class DepthObstacles(Node):
             q, t = transform.rotation, transform.translation
             base_points = points @ rotation([q.x, q.y, q.z, q.w]).T + [t.x, t.y, t.z]
             points = points[~floor_points(base_points)]
-        if len(points) == 0:
-            return
+        # Publish empty clouds too. Consumers treat this stream as a heartbeat:
+        # the collision monitor stops the robot and the mission aborts when it
+        # goes silent, which must not happen merely because nothing is nearby.
         self.publisher.publish(PointCloud2(
             header=image.header, height=1, width=len(points), fields=self.fields,
             is_bigendian=False, point_step=12, row_step=12 * len(points),

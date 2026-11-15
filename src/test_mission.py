@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from core import TargetRegistry,Grid,camera_surface_evidence,connected_nav_cells,observed_surface_mask
+from core import (TargetRegistry,Grid,camera_surface_evidence,connected_nav_cells,observed_surface_mask,
+                  marker_detection_range)
 
 
 @pytest.fixture
@@ -21,7 +22,7 @@ def mission():
     clock = SimpleNamespace(now=100.0)
     namespace = dict(Node=object,np=np,json=json,math=math,time=SimpleNamespace(monotonic=lambda:clock.now),
         camera_surface_evidence=camera_surface_evidence,connected_nav_cells=connected_nav_cells,
-        observed_surface_mask=observed_surface_mask,
+        observed_surface_mask=observed_surface_mask,marker_detection_range=marker_detection_range,
         Spin=SimpleNamespace(Goal=lambda:SimpleNamespace(target_yaw=0.,time_allowance=SimpleNamespace(sec=0))))
     exec(compile(ast.Module(body=[definition],type_ignores=[]),'mission.py','exec'),namespace)
     node = namespace['Mission'].__new__(namespace['Mission'])
@@ -749,3 +750,77 @@ def test_overdue_plan_revalidates_latest_map_before_motion(mission):
     assert node.state=='EXPLORE' and 'unsafe_navigation' not in node.events
     assert node.plan_diagnostic['rejection_reason']=='latest_map_unreachable'
     assert '_face_revisit_state' not in node.plan_diagnostic
+
+
+def test_stale_sensor_pauses_within_grace_and_resumes(mission):
+    node,clock = mission
+    node.cfg['health_grace'] = 10.
+    node.goal_handle = SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    node.health = lambda:'camera_localization_missing_or_stale'
+    node.tick()
+    assert node.state == 'CANCELING' and node.cancel_next == 'EXPLORE'
+    assert node.health_problem == 'camera_localization_missing_or_stale' and node.health_pauses == 1
+    assert 'cancel' in node.events and 'zero' in node.events
+    # The cancelled goal is not a navigation failure: nothing is blocked.
+    node.goal_handle = None
+    node.action_done(False)
+    assert node.state == 'EXPLORE' and not node.blocked
+    clock.now = 105.
+    node.health = lambda:None
+    node.tick()
+    assert node.health_problem is None and node.health_problem_since is None
+    assert node.state not in ('FINISHING','FINISHED') and node.health_pauses == 1
+
+
+def test_stale_sensor_ends_mission_after_grace(mission):
+    node,clock = mission
+    node.cfg['health_grace'] = 10.
+    node.health = lambda:'scan_missing_or_stale'
+    node.tick()
+    assert node.state != 'FINISHING'
+    clock.now = 109.
+    node.tick()
+    assert node.state != 'FINISHING'
+    clock.now = 110.5
+    node.tick()
+    assert node.state == 'FINISHING' and node.reason == 'scan_missing_or_stale'
+
+
+def test_hazard_and_zero_grace_stop_immediately(mission):
+    node,_ = mission
+    node.cfg['health_grace'] = 10.
+    node.hardware_hazard = 'bumper_contact'
+    node.health = lambda:'bumper_contact'
+    node.tick()
+    assert node.state == 'FINISHING' and node.reason == 'bumper_contact'
+
+
+def test_missing_pose_in_action_callback_does_not_crash(mission):
+    node,_ = mission
+    node.robot_pose = lambda:None
+    node.navigate((1.,1.,0.,'inspect'))
+    assert node.state == 'EXPLORE'
+    node.goal = (1.,1.,0.,'look')
+    node.face_goal()
+    assert node.state == 'OBSERVE'
+
+
+def test_marker_size_caps_observation_range_by_camera_resolution(mission):
+    node,_ = mission
+    messages = []
+    node.get_logger = lambda:SimpleNamespace(warn=messages.append,error=messages.append)
+    node.cfg.update(camera_observation_range=2.4,surface_standoff=1.8,marker_size=0.)
+    node.update_observation_limits(180.)
+    assert node.view_range() == 2.4 and not messages
+    # 0.20 m marker, fx 222 px: 0.9*222*0.20/14 = 2.85 m, beyond the configured 2.4 m.
+    node.cfg['marker_size'] = .20
+    node.update_observation_limits(222.)
+    assert node.observation_range == 2.4 and node.observation_standoff == 1.8 and not messages
+    # 0.10 m marker, fx 180 px: 0.9*180*0.10/14 = 1.157 m.
+    node.cfg['marker_size'] = .10
+    node.update_observation_limits(180.)
+    assert node.observation_range == pytest.approx(1.157,abs=1e-3)
+    assert node.observation_standoff == pytest.approx(.8*node.observation_range)
+    assert len(messages) == 1
+    node.update_observation_limits(180.)
+    assert len(messages) == 1

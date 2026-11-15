@@ -42,6 +42,12 @@ mission:
     finish_on_all_approached: true
     clearance: 0.3
     sensor_timeout: 2.0
+    # Hold still, instead of ending the trial, while a sensor stream is briefly stale.
+    health_grace: 10.0
+    # Edge length of the printed black square in metres. When set, observation
+    # range and standoff are capped to where this camera can still measure it.
+    # 0 keeps the simulation-tuned values below; run script/preflight.py first.
+    marker_size: 0.0
     recorder_timeout: 4.0
     max_sensor_future_offset: 0.1
     map_timeout: 15.0

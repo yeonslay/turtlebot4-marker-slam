@@ -21,7 +21,8 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 
 from osp_project.core import (Grid, TargetRegistry, plan_mission_goal, rotation,
-                              camera_surface_evidence, connected_nav_cells, observed_surface_mask)
+                              camera_surface_evidence, connected_nav_cells, observed_surface_mask,
+                              marker_detection_range)
 
 
 def yaw(q):
@@ -42,6 +43,7 @@ class Mission(Node):
                         cmd_vel_topic='/cmd_vel',stamped_cmd_vel=True,
                         duration=600.0,target_count=3,finish_on_all_approached=True,clearance=.30,
                         mission_time_source='steady',
+                        health_grace=0.0,marker_size=0.0,
                         sensor_timeout=2.0,recorder_timeout=2.0,max_sensor_future_offset=0.0,map_timeout=15.0,goal_timeout=50.0,
                         confirmation_hits=5,observation_dwell=2.0,
                         target_association_radius=.35,
@@ -83,6 +85,8 @@ class Mission(Node):
             raise ValueError('mission_time_source must be steady or ros')
         if self.cfg['duration'] <= 0 or self.cfg['target_count'] < 1:
             raise ValueError('duration and target_count must be positive')
+        if self.cfg['health_grace'] < 0 or self.cfg['marker_size'] < 0:
+            raise ValueError('health_grace and marker_size must be non-negative')
         if self.cfg['face_revisit_age']<=0 or self.cfg['face_revisit_quota']<1:
             raise ValueError('Face revisit age and quota must be positive')
         if self.cfg['region_size']<=0:
@@ -136,6 +140,10 @@ class Mission(Node):
         self.last_map = self.last_scan = self.last_odom = self.last_camera = self.last_recorder = -math.inf
         self.last_depth_obstacles = -math.inf
         self.hardware_hazard = None
+        self.health_problem,self.health_problem_since,self.health_pauses = None,None,0
+        self.observation_range = self.cfg['camera_observation_range']
+        self.observation_standoff = self.cfg['surface_standoff']
+        self.marker_range_limit = None
         self.speed,self.angular_speed = math.inf,math.inf
         self.stable_since = None
         self.started = None
@@ -253,7 +261,8 @@ class Mission(Node):
             self.last_recorder = -math.inf
 
     def on_depth_obstacles(self,msg):
-        if msg.width > 0 and msg.header.frame_id and self.stamp_fresh(msg.header.stamp) and self.buffer.can_transform(
+        # An empty cloud is a valid "nothing nearby" sample, not a dead sensor.
+        if msg.header.frame_id and self.stamp_fresh(msg.header.stamp) and self.buffer.can_transform(
                 self.cfg['base_frame'],msg.header.frame_id,Time.from_msg(msg.header.stamp)):
             self.last_depth_obstacles = time.monotonic()
 
@@ -272,6 +281,7 @@ class Mission(Node):
         if data['frame'] != self.cfg['map_frame'] or not -self.cfg['max_sensor_future_offset'] <= age < self.cfg['sensor_timeout']:
             return
         self.last_camera = time.monotonic()
+        self.update_observation_limits(data.get('fx'))
         if self.started is None or self.state in ('FINISHING','FINISHED'):
             return
         # Detect IDs during motion, but fuse metric positions only after settling.
@@ -325,6 +335,35 @@ class Mission(Node):
             self.state = 'CANCELING'
             self.cancel_action()
 
+    def update_observation_limits(self,fx):
+        """Never credit a face from farther than the real camera can decode the marker.
+
+        The configured ranges were tuned on simulated markers and intrinsics.
+        With marker_size set, cap them by the distance at which the printed
+        marker still spans the pixels perception requires for a metric fix.
+        """
+        size = self.cfg.get('marker_size',0.)
+        if not size or not fx or fx <= 0:
+            return
+        limit = .9*marker_detection_range(fx,size)
+        if limit == getattr(self,'marker_range_limit',None):
+            return
+        self.marker_range_limit = limit
+        self.observation_range = min(self.cfg['camera_observation_range'],limit)
+        self.observation_standoff = min(self.cfg['surface_standoff'],.8*self.observation_range)
+        if limit < self.cfg['camera_observation_range']:
+            self.get_logger().warn(
+                f'Marker of {size:.3f} m is measurable only within {limit:.2f} m with this camera: '
+                f'observation range {self.observation_range:.2f} m, standoff {self.observation_standoff:.2f} m.')
+        if self.observation_range < 1.0:
+            self.get_logger().error(
+                'Marker detection range is below 1.0 m; exploration cannot produce usable viewpoints. '
+                'Use a larger marker or a higher-resolution image topic.')
+
+    def view_range(self):
+        value = getattr(self,'observation_range',None)
+        return self.cfg.get('camera_observation_range',2.2) if value is None else value
+
     def record_camera_coverage(self,data,age,novel):
         # No completed-action or hypothetical full-circle observation credit.
         # Three distinct fresh frames must agree before a mapped face is retired.
@@ -344,7 +383,7 @@ class Mission(Node):
         if len(self.coverage_frames)<3:
             return
         seen = camera_surface_evidence(self.grid,[p for _,p in self.coverage_frames],
-                                       self.cfg['camera_observation_range']*(.8 if moving else 1.))
+                                       self.view_range()*(.8 if moving else 1.))
         new = seen[~observed_surface_mask(seen,self.surface_observations)]
         if len(new):
             self.surface_observations = np.concatenate((self.surface_observations,new))
@@ -605,8 +644,12 @@ class Mission(Node):
         self.send_action(self.spin_action,goal,'spin')
 
     def navigate(self,goal,align=True):
-        self.goal,self.state = goal,'NAVIGATE'
         pose = self.robot_pose()
+        if pose is None:
+            # Called from action callbacks as well, where health() has not run.
+            self.state,self.last_select = 'EXPLORE',time.monotonic()
+            return
+        self.goal,self.state = goal,'NAVIGATE'
         if goal[3] == 'look':
             self.face_goal()
             return
@@ -632,7 +675,7 @@ class Mission(Node):
 
     def face_goal(self):
         pose = self.robot_pose()
-        delta = math.atan2(math.sin(self.goal[2]-pose[2]),math.cos(self.goal[2]-pose[2]))
+        delta = 0. if pose is None else math.atan2(math.sin(self.goal[2]-pose[2]),math.cos(self.goal[2]-pose[2]))
         if abs(delta)<.1 or not self.look_allowed():
             self.state = 'OBSERVE'
             self.observe_until = time.monotonic()+self.cfg['observation_dwell']
@@ -686,8 +729,26 @@ class Mission(Node):
             return
         problem = self.health()
         if problem:
-            self.finish(problem)
+            # A real robot loses a sensor stream for a moment far more often than
+            # the simulator does. Hold still for a bounded grace period instead of
+            # ending the whole trial; hazards and a zero grace still stop at once.
+            grace = self.cfg.get('health_grace',0.)
+            since = getattr(self,'health_problem_since',None)
+            if getattr(self,'hardware_hazard',None) or grace <= 0 or (since is not None and now-since >= grace):
+                self.finish(problem)
+                return
+            if since is None:
+                self.health_problem_since = now
+                self.health_pauses = getattr(self,'health_pauses',0)+1
+            self.health_problem = problem
+            if self.pending or self.goal_handle is not None:
+                self.state,self.cancel_next = 'CANCELING','EXPLORE'
+                self.cancel_action()
+            self.zero_velocity()
             return
+        if getattr(self,'health_problem_since',None) is not None:
+            self.health_problem_since,self.health_problem = None,None
+            self.last_select = now
         records = self.registry.records()
         if getattr(self,'rgb_active',None) is not None and self.state in ('NAVIGATE','SCAN'):
             candidate = self.rgb_candidates.get(self.rgb_active)
@@ -784,7 +845,10 @@ class Mission(Node):
             return
         if self.state == 'PLANNING':
             if self.plan_future.done():
-                goal,self.plan_diagnostic = self.plan_future.result()
+                try:
+                    goal,self.plan_diagnostic = self.plan_future.result()
+                except Exception as error:  # A planner bug must not kill the node mid-drive.
+                    goal,self.plan_diagnostic = None,dict(planner_error=repr(error))
                 if '_face_revisit_state' in self.plan_diagnostic:
                     self.face_revisit_state = self.plan_diagnostic.pop('_face_revisit_state')
                     self.plan_diagnostic.update(plan_sequence=self.plan_sequence,
@@ -871,8 +935,9 @@ class Mission(Node):
                                               self.cfg['clearance'],records,
                                               [p for p,_ in self.visited],blocked,list(self.inspected),
                                               self.cfg['mapping_weight'],self.cfg['mapping_gain_cap'],
-                                              self.cfg['local_goal_radius'],self.cfg['surface_standoff'],
-                                              self.cfg['camera_observation_range'],self.cfg['compact_surface_weight'],
+                                              self.cfg['local_goal_radius'],
+                                              getattr(self,'observation_standoff',self.cfg['surface_standoff']),
+                                              self.view_range(),self.cfg['compact_surface_weight'],
                                               self.cfg['viewpoint_routing'],self.cfg['route_commitment'],tuple(self.route_tail),
                                               self.cfg['paired_box_views'],box_view_interval,
                                               self.cfg['avoid_box_backtracking'],tuple(self.transit_views),
@@ -921,6 +986,11 @@ class Mission(Node):
                     retired_frontiers=getattr(self,'retired_frontiers',0),
                     translation_stalls=getattr(self,'translation_stalls',0),
                     stationary_looks=self.stationary_looks,
+                    health_problem=getattr(self,'health_problem',None),
+                    health_pauses=getattr(self,'health_pauses',0),
+                    observation_range=self.view_range(),
+                    observation_standoff=getattr(self,'observation_standoff',self.cfg.get('surface_standoff')),
+                    marker_range_limit=getattr(self,'marker_range_limit',None),
                     approach_view_samples=len(getattr(self,'approach_views',[])),
                     last_navigation_result=self.last_navigation_result,
                     readiness=self.health() if self.state == 'READY' else None,
@@ -935,6 +1005,14 @@ def main(args=None):
         rclpy.spin(node)
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
+    except Exception:
+        # Do not leave a Nav2 goal driving the robot after this node dies.
+        node.get_logger().fatal('Mission crashed; cancelling the active goal and stopping.')
+        node.cancel_action()
+        for _ in range(10):
+            node.zero_velocity()
+            time.sleep(.05)
+        raise
     finally:
         node.planner.shutdown(cancel_futures=True)
         node.destroy_node()

@@ -94,10 +94,13 @@ def prepare(label):
         if jitter:
             body['x'] += rng.uniform(-jitter,jitter)
             body['y'] += rng.uniform(-jitter,jitter)
-    mission = yaml.safe_load(Path('resources/mission.yaml').read_text())
-    mission['mission']['ros__parameters']['finish_on_all_approached'] = False
-    mission['mission']['ros__parameters'].update(settings['mission'])
-    mission['navigation_tuning']['ros__parameters'].update(settings['navigation'])
+    # mission_config validates a deployment preset itself (for example the
+    # hardware YAML) instead of rebuilding its parameters on top of mission.yaml.
+    mission = yaml.safe_load(Path(settings.get('mission_config','resources/mission.yaml')).read_text())
+    if 'mission_config' not in settings:
+        mission['mission']['ros__parameters']['finish_on_all_approached'] = False
+    mission['mission']['ros__parameters'].update(settings.get('mission',{}))
+    mission.setdefault('navigation_tuning',{'ros__parameters':{}})['ros__parameters'].update(settings.get('navigation',{}))
     mission['slam_tuning'] = {'ros__parameters':settings.get('slam',{})}
     (output/'simulation.yaml').write_text(yaml.safe_dump(simulation,sort_keys=False))
     (output/'mission.yaml').write_text(yaml.safe_dump(mission,sort_keys=False))

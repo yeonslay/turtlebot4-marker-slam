@@ -21,6 +21,10 @@ if [ "${CHECK_MARKER_VISIBILITY:-0}" = 1 ]; then
     docker exec osp-jazzy-gpu0 bash -c 'source /opt/ros/jazzy/setup.bash && source run/install/setup.bash && python3 -c "from osp_project.capture_environment import main; raise SystemExit(main(marker_views=True))"' > "$trial/marker_visibility.log" 2>&1
     cp -r run/marker_visibility "$trial/marker_visibility"
 fi
+if python3 -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["settings"].get("depth_relay",False))' "$trial/manifest.json"; then
+    # Hardware presets read /oakd/stereo/*; the simulator publishes depth elsewhere.
+    docker exec -d osp-jazzy-gpu0 bash -c "source /opt/ros/jazzy/setup.bash && python3 script/sim_depth_relay.py > '$trial/depth_relay.log' 2>&1"
+fi
 docker exec -d osp-jazzy-gpu0 bash -c "bash script/start_mission_sim.sh '/work/$trial/mission.yaml' '/work/$trial/mission_results' > '$trial/mission.log' 2>&1"
 sleep 5
 docker exec -d osp-jazzy-gpu0 bash -c "source /opt/ros/jazzy/setup.bash && source run/install/setup.bash && python3 src/evaluate_sim.py --output '$trial' --wall-timeout '$wall_timeout' > '$trial/evaluation.log' 2>&1"
@@ -30,8 +34,9 @@ if python3 -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["setti
     docker exec -d osp-jazzy-gpu0 bash -c "source /opt/ros/jazzy/setup.bash && source run/install/setup.bash && python3 src/capture_run_video.py '$trial/robot_camera_raw.mp4' --wall-timeout '$wall_timeout' > '$trial/video_recording.log' 2>&1"
     sleep 2
 fi
-for attempt in {1..10}; do
-    docker exec osp-jazzy-gpu0 bash -c 'source /opt/ros/jazzy/setup.bash && timeout 8 ros2 service call /osp/start std_srvs/srv/Trigger {}' > "$trial/start.log" 2>&1
+# A timed-out call must reach the retry below instead of ending the script (set -e).
+for attempt in {1..15}; do
+    docker exec osp-jazzy-gpu0 bash -c 'source /opt/ros/jazzy/setup.bash && timeout 8 ros2 service call /osp/start std_srvs/srv/Trigger {}' > "$trial/start.log" 2>&1 || true
     if grep -q 'success=True' "$trial/start.log"; then started=true; break; fi
     sleep 3
 done

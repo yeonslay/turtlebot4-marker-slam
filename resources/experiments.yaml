@@ -7888,3 +7888,36 @@ trials:
     navigation:
       max_linear_speed: 0.25
       max_angular_speed: 0.65
+
+  # Hardware preset itself, in simulation time, on the fixed B/C/D layouts.
+  # depth_relay maps the simulated depth to the /oakd/stereo/* topics it reads.
+  bw_r32hw_b_preset:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 4102
+    wall_marker_count: 2
+    depth_relay: true
+    wall_timeout: 1900
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  bw_r32hw_c_preset:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 4103
+    wall_marker_count: 0
+    depth_relay: true
+    wall_timeout: 1900
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  bw_r32hw_d_preset:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 4104
+    wall_marker_count: 1
+    depth_relay: true
+    wall_timeout: 1900
+    mission:
+      mission_time_source: ros
+    navigation: {}

@@ -8,6 +8,15 @@ import numpy as np
 from scipy import ndimage
 
 
+# Shortest marker edge, in pixels, that perception accepts for a metric fix.
+MARKER_MIN_EDGE_PX = 14
+
+
+def marker_detection_range(fx, marker_size, min_edge_px=MARKER_MIN_EDGE_PX):
+    """Frontal distance at which a marker of marker_size metres spans min_edge_px."""
+    return fx*marker_size/min_edge_px
+
+
 def rotation(q):
     x, y, z, w = np.asarray(q, dtype=float) / np.linalg.norm(q)
     return np.array([

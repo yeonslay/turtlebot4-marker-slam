@@ -62,6 +62,21 @@ ROS_DOMAIN_ID=86 python3 -m pytest -q
 카메라·라이다 토픽 이름이 다르면 r32 YAML에서 실제 이름에 맞춥니다. RGB에서 마커가
 보이고 2D 라이다가 마커 부착면을 관측할 수 있어야 합니다.
 
+출발 전에 로봇을 정지시킨 상태에서 사전 점검을 실행합니다. 시뮬레이션에서는 성립하지만
+실기에서는 달라질 수 있는 조건(시계·지연, 정지 시 오도메트리 잡음, 라이다 무효 빔, 카메라 보정,
+마커 검출 가능 거리, 위험 감지)을 확인하며, `FAIL`은 임무가 시작되지 않거나 멈추는 조건입니다.
+`--marker-size`에는 인쇄한 마커의 검은 사각형 한 변 길이(m)를 넣습니다.
+
+```bash
+python3 script/preflight.py --config resources/mission_r32_hardware.yaml --marker-size 0.15
+```
+
+점검이 마커 검출 거리가 `camera_observation_range`보다 짧다고 보고하면 r32 YAML의
+`marker_size`에 같은 값을 넣습니다. 그러면 관측 거리와 접근 거리를 실제 카메라가 마커를
+측정할 수 있는 거리 이내로 줄입니다. `health_grace`(기본 10초) 동안의 센서 끊김은 임무를
+끝내지 않고 제자리에서 기다린 뒤 재개하며, 범퍼·낙하 등 위험 감지는 즉시 정지합니다.
+도크는 라이다보다 낮아 보이지 않으므로 도크에서 0.5m 이상 떨어진 곳에서 출발합니다.
+
 도크에서 나온 로봇을 지정된 출발 위치에 정지시킵니다. 이 launch가 새 SLAM과 Nav2를
 시작하므로 같은 ROS 도메인에 이미 실행 중인 SLAM·Nav2가 있다면 종료합니다.
 
@@ -155,6 +170,11 @@ r32는 **관측·지도 확장 보상 ÷ 이동·회전·최근 방문 비용 + 
 - `demo_boxes_walls.yaml`: 벽·상자 마커 실험 환경
 - `demo_simulation.yaml`: 사진·도면 기반 방·책상 환경
 - `experiments.yaml`: 고정 seed별 재현 조건
+
+실기 설정 자체는 `bw_r32hw_b_preset`, `bw_r32hw_c_preset`, `bw_r32hw_d_preset`으로 시뮬레이션에서
+검증합니다. `mission_config`로 r32 실기 YAML을 그대로 쓰고 제한 시간만 시뮬레이션 시간으로 재며,
+`script/sim_depth_relay.py`가 시뮬레이션 깊이 영상을 실기 토픽 이름으로 중계합니다. 시뮬레이션
+깊이에는 잡음이 없으므로 이 시험은 배선과 경로 선택을 검증할 뿐 실제 스테레오 잡음은 검증하지 않습니다.
 
 <details>
 <summary>이전 실험 기록과 Git 관리</summary>
