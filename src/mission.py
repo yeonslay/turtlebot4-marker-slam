@@ -556,6 +556,8 @@ class Mission(Node):
         self.action_timeout = self.cfg['goal_timeout']
         if kind == 'navigate':
             self.progress_anchor = self.robot_pose()[:2].copy()
+            self.progress_yaw = float(self.robot_pose()[2])
+            self.turn_since = self.progress_since
             self.progress_since = time.monotonic()
             distance = np.linalg.norm(np.asarray(self.goal[:2])-self.robot_pose()[:2])
             self.action_timeout = max(self.action_timeout,20.+distance/.10)
@@ -771,10 +773,21 @@ class Mission(Node):
         stationary_timeout = self.cfg['stationary_goal_timeout']
         navigating = self.state=='NAVIGATE' and self.goal_handle is not None and self.action_kind=='navigate'
         if navigating and self.cfg.get('translation_stall_timeout',0.)>0:
-            position = self.robot_pose()[:2]
+            pose = self.robot_pose()
+            position = pose[:2]
+            # Without the pre-alignment Spin (stop_on_no_route) Nav2 turns toward
+            # the path inside this action. A turn in progress postpones the stall
+            # verdict, but only up to twice the timeout: spinning with no forward
+            # progress is still a stall.
+            timeout = self.cfg['translation_stall_timeout']
+            heading = getattr(self,'progress_yaw',None)
+            if heading is None or abs(math.atan2(math.sin(pose[2]-heading),math.cos(pose[2]-heading)))>.35:
+                self.progress_yaw = float(pose[2])
+                self.turn_since = now if heading is not None else getattr(self,'turn_since',self.progress_since)
             if self.progress_anchor is None or np.linalg.norm(position-self.progress_anchor)>.12:
                 self.progress_anchor,self.progress_since = position.copy(),now
-            elif now-self.progress_since>self.cfg['translation_stall_timeout']:
+            idle = now-self.progress_since
+            if idle>2*timeout or (idle>timeout and now-getattr(self,'turn_since',self.progress_since)>timeout):
                 self.translation_stalls += 1
                 self.blocked.append((self.goal[:2],now))
                 self.state,self.cancel_next = 'CANCELING','EXPLORE'

@@ -824,3 +824,22 @@ def test_marker_size_caps_observation_range_by_camera_resolution(mission):
     assert len(messages) == 1
     node.update_observation_limits(180.)
     assert len(messages) == 1
+
+
+def test_translation_watchdog_allows_a_turn_in_progress_but_not_endless_spinning(mission):
+    node,clock=mission
+    node.cfg['translation_stall_timeout']=15.
+    node.progress_anchor=np.array([0.,0.])
+    node.progress_since=node.turn_since=80.
+    node.progress_yaw=0.
+    node.translation_stalls=0
+    node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    # 20 s without translation, but the heading just changed: still aligning.
+    node.robot_pose=lambda:np.array([0.,0.,1.0])
+    node.tick()
+    assert node.translation_stalls==0 and node.state=='NAVIGATE'
+    # Keeps turning past twice the timeout with no forward progress: a stall.
+    clock.now=111.
+    node.robot_pose=lambda:np.array([0.,0.,2.0])
+    node.tick()
+    assert node.translation_stalls==1 and node.state=='CANCELING'
