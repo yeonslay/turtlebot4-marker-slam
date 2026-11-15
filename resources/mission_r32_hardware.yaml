@@ -84,7 +84,11 @@ mission:
     detour_limit: 3
     detour_side: right
     stationary_look_limit: 2
-    depth_obstacle_topic: /osp/depth_obstacles
+    # LiDAR-only navigation by default. The depth layer marks an obstacle from a
+    # single point and has no outlier rejection: in simulation a 0.03% outlier
+    # rate left no reachable goal (README). Set to /osp/depth_obstacles to enable
+    # it only after script/preflight.py shows a clean cloud on the real robot.
+    depth_obstacle_topic: ''
     hazard_topic: /hazard_detection
     stationary_goal_timeout: 0.0
     viewpoint_routing: false

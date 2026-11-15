@@ -7900,6 +7900,7 @@ trials:
     wall_timeout: 1900
     mission:
       mission_time_source: ros
+      depth_obstacle_topic: /osp/depth_obstacles
     navigation: {}
   bw_r32hw_c_preset:
     simulation_config: resources/demo_boxes_walls.yaml
@@ -7910,6 +7911,7 @@ trials:
     wall_timeout: 1900
     mission:
       mission_time_source: ros
+      depth_obstacle_topic: /osp/depth_obstacles
     navigation: {}
   bw_r32hw_d_preset:
     simulation_config: resources/demo_boxes_walls.yaml
@@ -7920,6 +7922,7 @@ trials:
     wall_timeout: 1900
     mission:
       mission_time_source: ros
+      depth_obstacle_topic: /osp/depth_obstacles
     navigation: {}
 
   # Same preset without the depth obstacle stream (LiDAR-only navigation), and
@@ -7943,6 +7946,7 @@ trials:
     wall_timeout: 1900
     mission:
       mission_time_source: ros
+      depth_obstacle_topic: /osp/depth_obstacles
     navigation: {}
   bw_r32hw_c_nodepth:
     simulation_config: resources/demo_boxes_walls.yaml
@@ -7963,6 +7967,7 @@ trials:
     wall_timeout: 1900
     mission:
       mission_time_source: ros
+      depth_obstacle_topic: /osp/depth_obstacles
     navigation: {}
   bw_r32hw_d_nodepth:
     simulation_config: resources/demo_boxes_walls.yaml
@@ -7983,6 +7988,7 @@ trials:
     wall_timeout: 1900
     mission:
       mission_time_source: ros
+      depth_obstacle_topic: /osp/depth_obstacles
     navigation: {}
   bw_r32hw_b_depth_rangenoise:
     simulation_config: resources/demo_boxes_walls.yaml
@@ -7993,6 +7999,7 @@ trials:
     wall_timeout: 1900
     mission:
       mission_time_source: ros
+      depth_obstacle_topic: /osp/depth_obstacles
     navigation: {}
   bw_r32hw_b_depth_outliers_003:
     simulation_config: resources/demo_boxes_walls.yaml
@@ -8003,6 +8010,7 @@ trials:
     wall_timeout: 1900
     mission:
       mission_time_source: ros
+      depth_obstacle_topic: /osp/depth_obstacles
     navigation: {}
   bw_r32hw_b_depth_outliers_0003:
     simulation_config: resources/demo_boxes_walls.yaml
@@ -8013,4 +8021,5 @@ trials:
     wall_timeout: 1900
     mission:
       mission_time_source: ros
+      depth_obstacle_topic: /osp/depth_obstacles
     navigation: {}
