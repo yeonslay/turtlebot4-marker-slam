@@ -78,6 +78,7 @@ mission:
     stop_on_no_route: true
     no_route_wait: 4.0
     nav_goal_position_tolerance: 0.15
+    settled_arrival_radius: 0.30
     require_nav2_lifecycle: true
     frontier_block_radius: 0.18
     detour_costmap_topic: /global_costmap/costmap

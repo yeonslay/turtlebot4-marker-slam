@@ -67,7 +67,7 @@ class Mission(Node):
                         compact_surface_weight=1.0,
                         separate_final_yaw=False,
                         near_goal_recovery=True,stop_on_no_route=False,no_route_wait=0.0,
-                        nav_goal_position_tolerance=0.0,
+                        nav_goal_position_tolerance=0.0,settled_arrival_radius=0.0,
                         require_nav2_lifecycle=False,
                         frontier_block_radius=.65,
                         detour_costmap_topic='',detour_limit=0,detour_side='either',stationary_look_limit=0,
@@ -556,6 +556,7 @@ class Mission(Node):
         self.pending,self.cancel_requested = True,False
         self.action_started,self.action_kind = time.monotonic(),kind
         self.near_goal_since = None
+        self.settled_since = None
         self.action_timeout = self.cfg['goal_timeout']
         if kind == 'navigate':
             self.progress_anchor = self.robot_pose()[:2].copy()
@@ -602,6 +603,9 @@ class Mission(Node):
             pose = self.robot_pose()
             error = None if pose is None else float(np.linalg.norm(np.asarray(self.goal[:2])-pose[:2]))
             self.last_navigation_result = dict(nav2_succeeded=bool(success),position_error_m=error)
+            # Nav2 checked the same tolerance a moment earlier; a pose update of a
+            # centimetre between its verdict and this one must not void the arrival.
+            tolerance = max(tolerance,self.cfg.get('settled_arrival_radius',0.))
             success = success and error is not None and error <= tolerance
             self.last_navigation_result['accepted'] = bool(success)
         if not success:
@@ -775,6 +779,26 @@ class Mission(Node):
             return
         stationary_timeout = self.cfg['stationary_goal_timeout']
         navigating = self.state=='NAVIGATE' and self.goal_handle is not None and self.action_kind=='navigate'
+        radius = self.cfg.get('settled_arrival_radius',0.)
+        if navigating and radius>0:
+            # The controller often parks a few centimetres outside Nav2's goal
+            # tolerance, turns to the goal heading and then stands there until a
+            # watchdog throws the goal away. Parked, aligned and this close is an
+            # arrival: take the view instead of waiting for a verdict that never comes.
+            pose = self.robot_pose()
+            turn = abs(math.atan2(math.sin(self.goal[2]-pose[2]),math.cos(self.goal[2]-pose[2])))
+            parked = (np.linalg.norm(np.asarray(self.goal[:2])-pose[:2])<=radius and turn<=.25
+                      and self.speed<.03 and self.angular_speed<.05)
+            if not parked:
+                self.settled_since = None
+            elif getattr(self,'settled_since',None) is None:
+                self.settled_since = self.motion_time()
+            elif self.motion_time()-self.settled_since>=2.:
+                self.settled_since = None
+                self.settled_arrivals = getattr(self,'settled_arrivals',0)+1
+                self.state,self.cancel_next = 'CANCELING','OBSERVE'
+                self.cancel_action()
+                return
         if navigating and self.cfg.get('translation_stall_timeout',0.)>0:
             pose = self.robot_pose()
             position = pose[:2]
@@ -1051,6 +1075,7 @@ class Mission(Node):
                     marker_range_limit=getattr(self,'marker_range_limit',None),
                     approach_view_samples=len(getattr(self,'approach_views',[])),
                     deferred_targets=sorted(getattr(self,'deferred_targets',())),
+                    settled_arrivals=getattr(self,'settled_arrivals',0),
                     last_navigation_result=self.last_navigation_result,
                     readiness=self.health() if self.state == 'READY' else None,
                     stop_confirmed=self.state == 'FINISHED')

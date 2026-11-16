@@ -894,3 +894,43 @@ def test_unseen_target_is_set_aside_after_bounded_approaches(mission):
     plan(None,{})
     assert node.deferred_targets==set() and node.approach_attempts=={} and node.state=='EXPLORE'
     assert 'spin' not in node.events
+
+
+def test_parked_aligned_robot_just_outside_tolerance_counts_as_arrived(mission):
+    node,clock=mission
+    node.cfg.update(settled_arrival_radius=.30,translation_stall_timeout=15.)
+    node.goal=(1.,2.,.5,'inspect')
+    node.progress_anchor=np.array([.8,2.]);node.progress_since=node.turn_since=99.;node.progress_yaw=.5
+    node.translation_stalls=0
+    node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    node.robot_pose=lambda:np.array([.8,2.,.45])
+    node.tick()
+    assert node.state=='NAVIGATE'
+    clock.now+=2.1
+    node.tick()
+    assert node.state=='CANCELING' and node.cancel_next=='OBSERVE' and node.settled_arrivals==1
+    assert not node.blocked and node.translation_stalls==0
+    node.action_done(False)
+    assert node.state=='OBSERVE'
+
+
+@pytest.mark.parametrize('pose,speed,angular',[((.8,2.,1.2),0.,0.),((.5,2.,.5),0.,0.),((.8,2.,.5),.1,0.),((.8,2.,.5),0.,.3)])
+def test_settled_arrival_needs_a_parked_aligned_nearby_robot(mission,pose,speed,angular):
+    node,clock=mission
+    node.cfg['settled_arrival_radius']=.30
+    node.goal=(1.,2.,.5,'inspect')
+    node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    node.robot_pose=lambda:np.array(pose)
+    node.speed,node.angular_speed=speed,angular
+    node.tick();clock.now+=3.;node.tick()
+    assert node.state=='NAVIGATE' and not node.events
+
+
+def test_nav2_arrival_survives_a_centimetre_of_pose_jitter(mission):
+    node,_=mission
+    node.cfg.update(nav_goal_position_tolerance=.15,settled_arrival_radius=.30)
+    node.goal=(1.,2.,0.,'inspect')
+    node.detour_attempts,node.detour_reference_yaw=0,None
+    node.robot_pose=lambda:np.array([1.162,2.,0.])
+    node.action_done(True)
+    assert node.state=='OBSERVE' and node.last_navigation_result['accepted'] and not node.blocked
