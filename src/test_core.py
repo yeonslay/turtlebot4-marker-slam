@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 import pytest
 import yaml
+from scipy import ndimage
 
 from core import (Grid, TargetRegistry, choose_goal, inspection_candidates, visible_surfaces,
                   plan_mission_goal, mapping_gain, depth_point, lidar_intersection, transform,
@@ -1378,3 +1379,26 @@ def test_wall_novelty_prefers_unobserved_region_without_extra_scheduler(monkeypa
     assert goal==far and diag['wall_region_novelty']>.9
     covered[1]=True
     assert plan_mission_goal(grid,robot,.3,[],[],[],**kwargs)[0]==near
+
+
+def test_layout_randomization_is_opt_in_reproducible_and_keeps_boxes_clear():
+    template = load_scene(config_path='resources/demo_boxes_walls.yaml')
+    baseline = randomize_scene(template,6201)
+    assert [(b['x'],b['y'],b['yaw']) for b in baseline['obstacles']] == \
+        [(b['x'],b['y'],b['yaw']) for b in template['obstacles']]
+    varied = load_scene(config_path='resources/demo_boxes_walls.yaml')
+    varied['randomization'].update(relocate_obstacles=True,obstacle_yaw_jitter=.6,extra_obstacles=3,marker_scale=.6)
+    a,b = randomize_scene(varied,6201),randomize_scene(varied,6201)
+    assert a['obstacles'] == b['obstacles'] and len(a['obstacles']) == len(template['obstacles'])+3
+    assert {t['size'] for t in a['targets']} == {.12,.18,.15}
+    centres = np.array([[o['x'],o['y']] for o in a['obstacles']])
+    gaps = np.linalg.norm(centres[:,None]-centres[None],axis=2)+np.eye(len(centres))*9
+    assert gaps.min() >= 1.6
+    width,length = a['room_size']
+    static = scene_grid(dict(a,obstacles=[],targets=[]))
+    clearance = ndimage.distance_transform_edt(np.pad(static == 0,1))[1:-1,1:-1]*.05
+    for body in a['obstacles']:
+        row,col = int((body['y']+length/2)/.05),int((body['x']+width/2)/.05)
+        assert clearance[row,col] >= math.hypot(body['sx'],body['sy'])/2+.75-.05
+    assert all(t['attached_to'].startswith('wall_') or t['attached_to'] in {o['name'] for o in a['obstacles']}
+               for t in a['targets'])

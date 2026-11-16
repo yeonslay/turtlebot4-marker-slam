@@ -57,12 +57,55 @@ def target_hidden(scene,pose,target,grid=None):
                for offset in (-target['size']*.65,0.,target['size']*.65))
 
 
+def randomize_layout(scene,rng):
+    """Optionally move, rotate and add boxes and shrink markers. Simulator-only.
+
+    Off unless the randomization block asks for it, so existing seeds replay.
+    Relocated boxes keep 0.75 m free around them and 1.6 m between centres, so
+    every face stays reachable and no aisle is sealed.
+    """
+    cfg = scene['randomization']
+    scale = cfg.get('marker_scale',1.)
+    if scale != 1.:
+        for target in scene['targets']:
+            target['size'] = round(target['size']*scale,3)
+    relocate,extra = cfg.get('relocate_obstacles',False),int(cfg.get('extra_obstacles',0))
+    yaw_jitter = cfg.get('obstacle_yaw_jitter',0.)
+    if not (relocate or extra or yaw_jitter):
+        return
+    width,length = scene['room_size']
+    resolution = .05
+    static = scene_grid(dict(scene,obstacles=[],targets=[]),resolution)
+    clearance = ndimage.distance_transform_edt(np.pad(static == 0,1))[1:-1,1:-1]*resolution
+    bodies = [dict(body) for body in scene['obstacles']]
+    originals = len(bodies)
+    bodies += [dict(bodies[i % originals],name=f'distractor_{i}') for i in range(extra)]
+    placed = [] if relocate else [np.array([b['x'],b['y']]) for b in bodies[:originals]]
+    for index,body in enumerate(bodies):
+        if yaw_jitter:
+            body['yaw'] = float(body['yaw']+rng.uniform(-yaw_jitter,yaw_jitter))
+        if not relocate and index < originals:
+            continue
+        options = np.argwhere(clearance >= math.hypot(body['sx'],body['sy'])/2+.75)
+        for _ in range(500):
+            row,col = options[rng.integers(len(options))]
+            point = np.array([-width/2+(col+.5)*resolution,-length/2+(row+.5)*resolution])
+            if all(np.linalg.norm(point-other) >= 1.6 for other in placed):
+                break
+        else:
+            raise ValueError('Could not place a randomized obstacle with the required clearance')
+        placed.append(point)
+        body.update(x=float(point[0]),y=float(point[1]))
+    scene['obstacles'] = bodies
+
+
 def randomize_scene(template,seed):
     """Sample start and occluded wall/box targets using simulator-only geometry."""
     scene = deepcopy(template)
     rng = np.random.default_rng(seed)
     scene['seed'] = int(seed)
     cfg = scene['randomization']
+    randomize_layout(scene,rng)
     wall_count = cfg.get('wall_marker_count',0)
     if not 0 <= wall_count < len(scene['targets']):
         raise ValueError('wall_marker_count must retain at least one box target')

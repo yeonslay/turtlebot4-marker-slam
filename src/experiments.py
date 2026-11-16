@@ -88,6 +88,9 @@ def prepare(label):
     scene = simulation['scenes'][simulation['scenario']]
     if scene.get('randomization',{}).get('enabled',False):
         scene['randomization'].update(seed=settings['seed'],wall_marker_count=settings['wall_marker_count'])
+        # Optional layout randomization: relocate_obstacles, obstacle_yaw_jitter,
+        # extra_obstacles, marker_scale (see sim_world.randomize_layout).
+        scene['randomization'].update(settings.get('randomization',{}))
     jitter = settings.get('obstacle_jitter',0.)
     rng = random.Random(settings.get('seed',0))
     for body in scene['obstacles']:

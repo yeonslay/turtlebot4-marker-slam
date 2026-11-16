@@ -8023,3 +8023,156 @@ trials:
       mission_time_source: ros
       depth_obstacle_topic: /osp/depth_obstacles
     navigation: {}
+
+  # Current policy (r32 hardware preset, LiDAR-only) on wider randomization.
+  # a: new start/marker seeds on the fixed layout. b: boxes relocated and rotated.
+  # c: b plus three unmarked boxes. d: b with 0.6x markers, with and without
+  # the marker_size range cap.
+  rnd_a_s6101:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6101
+    wall_marker_count: 0
+    wall_timeout: 1900
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  rnd_a_s6102:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6102
+    wall_marker_count: 1
+    wall_timeout: 1900
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  rnd_a_s6103:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6103
+    wall_marker_count: 2
+    wall_timeout: 1900
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  rnd_a_s6104:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6104
+    wall_marker_count: 1
+    wall_timeout: 1900
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  rnd_b_s6201:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6201
+    wall_marker_count: 0
+    wall_timeout: 1900
+    randomization: {relocate_obstacles: true, obstacle_yaw_jitter: 0.6}
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  rnd_b_s6202:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6202
+    wall_marker_count: 1
+    wall_timeout: 1900
+    randomization: {relocate_obstacles: true, obstacle_yaw_jitter: 0.6}
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  rnd_b_s6203:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6203
+    wall_marker_count: 2
+    wall_timeout: 1900
+    randomization: {relocate_obstacles: true, obstacle_yaw_jitter: 0.6}
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  rnd_b_s6204:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6204
+    wall_marker_count: 1
+    wall_timeout: 1900
+    randomization: {relocate_obstacles: true, obstacle_yaw_jitter: 0.6}
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  rnd_c_s6301:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6301
+    wall_marker_count: 1
+    wall_timeout: 1900
+    randomization: {relocate_obstacles: true, obstacle_yaw_jitter: 0.6, extra_obstacles: 3}
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  rnd_c_s6302:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6302
+    wall_marker_count: 0
+    wall_timeout: 1900
+    randomization: {relocate_obstacles: true, obstacle_yaw_jitter: 0.6, extra_obstacles: 3}
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  rnd_c_s6303:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6303
+    wall_marker_count: 2
+    wall_timeout: 1900
+    randomization: {relocate_obstacles: true, obstacle_yaw_jitter: 0.6, extra_obstacles: 3}
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  rnd_d_s6401_capped:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6401
+    wall_marker_count: 1
+    wall_timeout: 1900
+    randomization: {relocate_obstacles: true, obstacle_yaw_jitter: 0.6, marker_scale: 0.6}
+    mission:
+      mission_time_source: ros
+      marker_size: 0.12
+    navigation: {}
+  rnd_d_s6401_uncapped:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6401
+    wall_marker_count: 1
+    wall_timeout: 1900
+    randomization: {relocate_obstacles: true, obstacle_yaw_jitter: 0.6, marker_scale: 0.6}
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  rnd_d_s6402_capped:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6402
+    wall_marker_count: 0
+    wall_timeout: 1900
+    randomization: {relocate_obstacles: true, obstacle_yaw_jitter: 0.6, marker_scale: 0.6}
+    mission:
+      mission_time_source: ros
+      marker_size: 0.12
+    navigation: {}
+  rnd_d_s6402_uncapped:
+    simulation_config: resources/demo_boxes_walls.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6402
+    wall_marker_count: 0
+    wall_timeout: 1900
+    randomization: {relocate_obstacles: true, obstacle_yaw_jitter: 0.6, marker_scale: 0.6}
+    mission:
+      mission_time_source: ros
+    navigation: {}

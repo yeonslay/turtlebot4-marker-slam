@@ -843,3 +843,26 @@ def test_translation_watchdog_allows_a_turn_in_progress_but_not_endless_spinning
     node.robot_pose=lambda:np.array([0.,0.,2.0])
     node.tick()
     assert node.translation_stalls==1 and node.state=='CANCELING'
+
+
+def test_translation_watchdog_follows_the_simulator_clock(mission):
+    node,clock=mission
+    node.cfg.update(translation_stall_timeout=15.,mission_time_source='ros')
+    sim=SimpleNamespace(now=100.)
+    node.get_clock=lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=int(sim.now*1e9)))
+    node.started_ros=0.
+    node.progress_anchor=np.array([0.,0.])
+    node.progress_since=node.turn_since=100.
+    node.progress_yaw=0.
+    node.translation_stalls=0
+    node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    node.robot_pose=lambda:np.array([0.,0.,0.])
+    # 40 s of wall time but only 10 s of simulated motion: not a stall yet.
+    clock.now+=40.
+    sim.now=110.
+    node.tick()
+    assert node.translation_stalls==0 and node.state=='NAVIGATE'
+    sim.now=116.
+    node.tick()
+    assert node.translation_stalls==1 and node.state=='CANCELING'
+

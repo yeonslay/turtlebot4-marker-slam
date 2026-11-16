@@ -36,7 +36,7 @@ if python3 -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["setti
     sleep 2
 fi
 # A timed-out call must reach the retry below instead of ending the script (set -e).
-for attempt in {1..15}; do
+for attempt in {1..60}; do
     docker exec osp-jazzy-gpu0 bash -c 'source /opt/ros/jazzy/setup.bash && timeout 8 ros2 service call /osp/start std_srvs/srv/Trigger {}' > "$trial/start.log" 2>&1 || true
     if grep -q 'success=True' "$trial/start.log"; then started=true; break; fi
     sleep 3

@@ -557,8 +557,8 @@ class Mission(Node):
         if kind == 'navigate':
             self.progress_anchor = self.robot_pose()[:2].copy()
             self.progress_yaw = float(self.robot_pose()[2])
+            self.progress_since = self.motion_time()
             self.turn_since = self.progress_since
-            self.progress_since = time.monotonic()
             distance = np.linalg.norm(np.asarray(self.goal[:2])-self.robot_pose()[:2])
             self.action_timeout = max(self.action_timeout,20.+distance/.10)
         future = client.send_goal_async(goal)
@@ -780,14 +780,15 @@ class Mission(Node):
             # verdict, but only up to twice the timeout: spinning with no forward
             # progress is still a stall.
             timeout = self.cfg['translation_stall_timeout']
+            moved = self.motion_time()
             heading = getattr(self,'progress_yaw',None)
             if heading is None or abs(math.atan2(math.sin(pose[2]-heading),math.cos(pose[2]-heading)))>.35:
                 self.progress_yaw = float(pose[2])
-                self.turn_since = now if heading is not None else getattr(self,'turn_since',self.progress_since)
+                self.turn_since = moved if heading is not None else getattr(self,'turn_since',self.progress_since)
             if self.progress_anchor is None or np.linalg.norm(position-self.progress_anchor)>.12:
-                self.progress_anchor,self.progress_since = position.copy(),now
-            idle = now-self.progress_since
-            if idle>2*timeout or (idle>timeout and now-getattr(self,'turn_since',self.progress_since)>timeout):
+                self.progress_anchor,self.progress_since = position.copy(),moved
+            idle = moved-self.progress_since
+            if idle>2*timeout or (idle>timeout and moved-getattr(self,'turn_since',self.progress_since)>timeout):
                 self.translation_stalls += 1
                 self.blocked.append((self.goal[:2],now))
                 self.state,self.cancel_next = 'CANCELING','EXPLORE'
@@ -967,6 +968,14 @@ class Mission(Node):
                                               self.cfg.get('frontier_block_radius',.65),self.detour_costmap,
                                               self.cfg['detour_side'],allow_detour,self.detour_reference_yaw,
                                               self.look_allowed())
+
+    def motion_time(self):
+        # The stall verdict times the robot's own motion, so it follows the clock the
+        # robot moves in. A simulator slower than real time would otherwise shrink
+        # the allowance (15 s of wall time is 6 s of motion at 0.4x).
+        if self.cfg.get('mission_time_source','steady')=='ros':
+            return self.get_clock().now().nanoseconds*1e-9
+        return time.monotonic()
 
     def mission_elapsed(self):
         if self.started is None:
