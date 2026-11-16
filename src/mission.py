@@ -60,6 +60,7 @@ class Mission(Node):
                         global_object_revisit=False,
                         opportunistic_box_range=0.,frontier_min_gain=.5,retire_stale_frontiers=False,
                         translation_stall_timeout=0.,
+                        approach_attempt_limit=3,
                         object_completion_range=0.,
                         confirmed_box_discount=1.,
                         nearby_box_inspection=False,
@@ -169,6 +170,8 @@ class Mission(Node):
         self.rgb_steps = 0
         self.rgb_until = 0.
         self.rgb_approaches = 0
+        self.approach_attempts = {}
+        self.deferred_targets = set()
         self.rgb_reacquired = False
         self.rgb_reacquisitions = 0
         self.rgb_end_reason = None
@@ -876,6 +879,14 @@ class Mission(Node):
                 self.route_tail = self.plan_diagnostic.get('route_tail',self.route_tail)
                 self.plan_future = None
                 self.state = 'EXPLORE'
+                if goal is None and getattr(self,'deferred_targets',None):
+                    # Nothing else is left to look at: the set-aside targets get
+                    # another round rather than ending the search early.
+                    for marker_id in self.deferred_targets:
+                        self.approach_attempts.pop(marker_id,None)
+                    self.deferred_targets = set()
+                    self.last_select = 0.
+                    return
                 if goal is not None and self.cfg.get('detour_costmap_topic'):
                     pose = self.robot_pose()
                     if pose is None or not self.nav2_can_reach(pose,goal):
@@ -894,6 +905,7 @@ class Mission(Node):
                         self.detour_attempts += 1
                         self.detour_reference_yaw = self.plan_diagnostic['detour_reference_yaw']
                     self.no_route_since = None
+                    self.count_approach(goal)
                     self.navigate(goal)
                 elif self.cfg['stop_on_no_route']:
                     if self.no_route_since is None:
@@ -945,8 +957,10 @@ class Mission(Node):
             self.planning_revision=self.map_revision
         box_view_interval = self.cfg['box_view_interval'] if approached < self.cfg['target_count'] else 0
         allow_detour = self.detour_attempts < self.cfg['detour_limit']
+        deferred = getattr(self,'deferred_targets',())
         self.plan_future = self.planner.submit(plan_mission_goal,grid,robot,
-                                              self.cfg['clearance'],records,
+                                              self.cfg['clearance'],
+                                              [r for r in records if r['id'] not in deferred],
                                               [p for p,_ in self.visited],blocked,list(self.inspected),
                                               self.cfg['mapping_weight'],self.cfg['mapping_gain_cap'],
                                               self.cfg['local_goal_radius'],
@@ -968,6 +982,28 @@ class Mission(Node):
                                               self.cfg.get('frontier_block_radius',.65),self.detour_costmap,
                                               self.cfg['detour_side'],allow_detour,self.detour_reference_yaw,
                                               self.look_allowed())
+
+    def count_approach(self,goal):
+        """Set a target aside after approach_attempt_limit visits in a row that never saw it.
+
+        A false detection confirmed from far away is never seen again nearby, so
+        without a bound the robot spends the whole mission driving at it. A real
+        marker keeps being measured on the way in, which restarts the count.
+        """
+        limit = self.cfg.get('approach_attempt_limit',0)
+        target = self.plan_diagnostic.get('approach_target')
+        if goal[3] != 'approach' or target is None or limit <= 0:
+            return
+        if not hasattr(self,'approach_attempts'):
+            self.approach_attempts,self.deferred_targets = {},set()
+        seen = next((r['last_stamp'] for r in self.registry.records() if r['id']==target),None)
+        count,last_seen = self.approach_attempts.get(target,(0,None))
+        count = count+1 if seen == last_seen else 1
+        self.approach_attempts[target] = (count,seen)
+        if count >= limit:
+            self.deferred_targets.add(target)
+            self.get_logger().warn(f'Marker {target} not seen again in {limit} approaches. '
+                                   'Searching elsewhere first.')
 
     def motion_time(self):
         # The stall verdict times the robot's own motion, so it follows the clock the
@@ -1014,6 +1050,7 @@ class Mission(Node):
                     observation_standoff=getattr(self,'observation_standoff',self.cfg.get('surface_standoff')),
                     marker_range_limit=getattr(self,'marker_range_limit',None),
                     approach_view_samples=len(getattr(self,'approach_views',[])),
+                    deferred_targets=sorted(getattr(self,'deferred_targets',())),
                     last_navigation_result=self.last_navigation_result,
                     readiness=self.health() if self.state == 'READY' else None,
                     stop_confirmed=self.state == 'FINISHED')

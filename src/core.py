@@ -17,6 +17,16 @@ def marker_detection_range(fx, marker_size, min_edge_px=MARKER_MIN_EDGE_PX):
     return fx*marker_size/min_edge_px
 
 
+def marker_edge_metres(polygon, depth, fx):
+    """Physical length of the longest image edge of a quad seen at depth metres.
+
+    Foreshortening only shrinks an edge, so the longest one is a lower bound of
+    the real side: a box face decoded as a marker still measures as a box face.
+    """
+    polygon = np.asarray(polygon,dtype=float).reshape(4,2)
+    return float(np.max(np.linalg.norm(polygon-np.roll(polygon,1,axis=0),axis=1))*depth/fx)
+
+
 def rotation(q):
     x, y, z, w = np.asarray(q, dtype=float) / np.linalg.norm(q)
     return np.array([
@@ -1013,6 +1023,7 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
                                target=[record['x'],record['y']],reachability=reachability,seen_from=record.get('seen_from'),
                                view_blocked=approach_views)
             if goal is not None:
+                diagnostic['approach_target'] = record.get('id')
                 return goal,diagnostic
     if simple_remaining is not None:
         goal,diagnostic = plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,

@@ -1402,3 +1402,13 @@ def test_layout_randomization_is_opt_in_reproducible_and_keeps_boxes_clear():
         assert clearance[row,col] >= math.hypot(body['sx'],body['sy'])/2+.75-.05
     assert all(t['attached_to'].startswith('wall_') or t['attached_to'] in {o['name'] for o in a['obstacles']}
                for t in a['targets'])
+
+def test_marker_edge_metres_separates_a_box_face_from_a_printed_marker():
+    from core import marker_edge_metres
+    square=lambda side:np.array([[0,0],[side,0],[side,side],[0,side]],dtype=float)+50
+    # 14 px at 8 m with fx 190: a 0.6 m box face, not a marker.
+    assert marker_edge_metres(square(14),8.,190.)==pytest.approx(.589,abs=1e-3)
+    # A 0.2 m marker at 1.8 m, also seen obliquely (narrower, same height).
+    assert marker_edge_metres(square(21.1),1.8,190.)==pytest.approx(.2,abs=2e-3)
+    oblique=np.array([[0,0],[9,1],[9,20],[0,21.1]],dtype=float)
+    assert .18<marker_edge_metres(oblique,1.8,190.)<=.2

@@ -15,7 +15,8 @@ from sensor_msgs.msg import CameraInfo, Image, LaserScan
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
-from osp_project.core import MARKER_MIN_EDGE_PX, depth_point, lidar_intersection, rotation, transform
+from osp_project.core import (MARKER_MIN_EDGE_PX, depth_point, lidar_intersection, marker_edge_metres,
+                              rotation, transform)
 
 
 def tf_parts(tf):
@@ -51,7 +52,9 @@ class Perception(Node):
                         depth_alignment_verified=False,
                         base_frame='base_link', map_frame='map',
                         sync_slop=.08, max_sensor_age=.5, max_sensor_future_offset=0.0, max_processing_hz=8.0,
-                        min_depth=.25, max_depth=5.0)
+                        min_depth=.25, max_depth=5.0,
+                        # Largest printed marker side in metres; 0 disables the check.
+                        max_marker_size=.45)
         for key,value in defaults.items():
             self.declare_parameter(key,value)
         self.cfg = {key:self.get_parameter(key).value for key in defaults}
@@ -177,6 +180,7 @@ class Perception(Node):
             points[~good] = np.nan
             points = transform(points,*laser_to_base)
         detections = []
+        oversized = set()
         if ids is not None:
             for marker_id,polygon in zip(ids.flatten(),corners):
                 polygon = polygon.reshape(4,2).astype(float)
@@ -184,6 +188,7 @@ class Perception(Node):
                     scale = .001 if ranger.encoding == '16UC1' else 1.0
                     p = depth_point(depths,polygon,k,scale,self.cfg['min_depth'],self.cfg['max_depth'])
                     point = None if p is None else transform(p,*sensor_to_base)
+                    depth = None if p is None else float(p[2])
                 else:
                     center = np.mean(polygon,axis=0).reshape(1,1,2)
                     if self.cfg['rgb_rectified']:
@@ -196,16 +201,27 @@ class Perception(Node):
                         ray = np.array([xy[0],xy[1],1.0])
                     else:
                         continue
+                    along_axis = 1/np.linalg.norm(ray)
                     ray = rotation(sensor_to_base[1]) @ ray
                     point = lidar_intersection(sensor_to_base[0],ray,points)
+                    depth = (None if point is None else
+                             float(np.linalg.norm(np.asarray(point)-sensor_to_base[0])*along_axis))
                 if point is None or not np.all(np.isfinite(point)):
                     continue
+                # A dark box face on a light wall decodes as a marker from far away.
+                # Its range gives its real size, which no printed marker reaches.
+                size = marker_edge_metres(polygon,depth,k[0,0])
+                if 0 < self.cfg['max_marker_size'] < size:
+                    oversized.add(int(marker_id))
+                    continue
                 mapped = transform(point,*base_to_map)
-                detections.append(dict(id=int(marker_id),point=mapped.tolist()))
+                detections.append(dict(id=int(marker_id),point=mapped.tolist(),size=size))
+        seen = [] if ids is None else [i for i in ids.flatten().tolist() if i not in oversized]
+        bearings = [b for b in bearings if b['id'] not in oversized]
         payload = dict(stamp=stamp.nanoseconds/1e9,frame=self.cfg['map_frame'],
-                       robot=base_to_map[0],ids=[] if ids is None else ids.flatten().tolist(),
+                       robot=base_to_map[0],ids=seen,
                        detections=detections,bearings=bearings,mode=self.cfg['localization_mode'],
-                       fx=float(k[0,0]))
+                       fx=float(k[0,0]),oversized=sorted(oversized))
         heading = rotation(base_to_map[1])[:,0]
         payload['robot_yaw'] = float(np.arctan2(heading[1],heading[0]))
         self.publisher.publish(String(data=json.dumps(payload,allow_nan=False)))

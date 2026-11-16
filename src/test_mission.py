@@ -866,3 +866,31 @@ def test_translation_watchdog_follows_the_simulator_clock(mission):
     node.tick()
     assert node.translation_stalls==1 and node.state=='CANCELING'
 
+
+def test_unseen_target_is_set_aside_after_bounded_approaches(mission):
+    node,_=mission
+    node.cfg['approach_attempt_limit']=3
+    node.get_logger=lambda:SimpleNamespace(warn=lambda text:node.events.append(text))
+    node.navigate=lambda goal:node.events.append(('navigate',goal[3]))
+    node.route_tail=[]
+    for stamp in (1.,2.,3.):
+        node.registry.add(0,[5.,0.],stamp,[0.,0.])
+    goal=(1.,0.,0.,'approach')
+    def plan(result,diagnostic):
+        node.state='PLANNING'
+        node.plan_future=SimpleNamespace(done=lambda:True,result=lambda:(result,dict(diagnostic)))
+        node.tick()
+    plan(goal,dict(approach_target=0));plan(goal,dict(approach_target=0))
+    # Measured again on the way in: a real marker restarts the count.
+    node.registry.add(0,[5.,0.],4.,[2.,0.])
+    plan(goal,dict(approach_target=0));plan(goal,dict(approach_target=0))
+    assert node.deferred_targets==set()
+    plan(goal,dict(approach_target=0))
+    assert node.deferred_targets=={0}
+    # Other goals do not count against a target.
+    plan((2.,0.,0.,'inspect'),{})
+    assert node.approach_attempts[0][0]==3
+    # With nowhere else to go the target is released for another bounded round.
+    plan(None,{})
+    assert node.deferred_targets==set() and node.approach_attempts=={} and node.state=='EXPLORE'
+    assert 'spin' not in node.events
