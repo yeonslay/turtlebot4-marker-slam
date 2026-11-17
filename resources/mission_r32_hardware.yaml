@@ -80,6 +80,10 @@ mission:
     near_goal_recovery: false
     stop_on_no_route: true
     no_route_wait: 4.0
+    # When the goal is more than this far behind (radians, about 120 deg) and
+    # the robot has stood still for 2 s, turn in place toward it and drive on.
+    # Nav2 turns toward the path by itself in every other case.
+    rear_goal_align_angle: 2.1
     nav_goal_position_tolerance: 0.15
     settled_arrival_radius: 0.30
     require_nav2_lifecycle: true

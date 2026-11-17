@@ -394,6 +394,59 @@ def test_rear_goal_rotates_before_forward_only_navigation(mission):
     assert not node.inspected  # A partial turn must not count as a full camera scan.
 
 
+def stuck_behind(node,clock,goal):
+    """Navigate toward goal while parked, two ticks 2.1 s apart."""
+    node.goal = goal
+    node.goal_handle = SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    node.tick();clock.now += 2.1;node.tick()
+
+
+def test_turns_in_place_only_after_standing_still_with_the_goal_behind(mission):
+    node,clock = mission
+    node.cfg.update(stop_on_no_route=True,rear_goal_align_angle=2.1)
+    node.spin_action = object()
+    stuck_behind(node,clock,(-.42,.02,0.,'inspect'))
+    assert node.state=='CANCELING' and node.cancel_next=='ALIGN' and node.rear_turns==1
+    assert not node.blocked
+    sent = []
+    node.send_action = lambda client,goal,kind:sent.append((round(goal.target_yaw,2),kind))
+    node.goal_handle = None
+    node.action_done(False)  # the cancelled navigation reports back
+    assert node.state=='SCAN' and sent==[(round(math.atan2(.02,-.42),2),'align')]
+    continued = []
+    node.navigate = lambda goal,align=True:continued.append((goal,align))
+    node.action_kind = 'align'
+    node.action_done(True)
+    assert continued == [((-.42,.02,0.,'inspect'),False)]
+
+
+@pytest.mark.parametrize('goal,speed,angular',[((0.,1.,0.,'inspect'),0.,0.),  # beside, not behind
+                                              ((-.42,0.,0.,'inspect'),0.,.3),  # already turning
+                                              ((-.2,0.,0.,'inspect'),0.,0.)])  # too close to matter
+def test_no_rear_turn_unless_parked_with_the_goal_behind(mission,goal,speed,angular):
+    node,clock = mission
+    node.cfg.update(stop_on_no_route=True,rear_goal_align_angle=2.1)
+    node.speed,node.angular_speed = speed,angular
+    stuck_behind(node,clock,goal)
+    assert node.state=='NAVIGATE' and not getattr(node,'rear_turns',0)
+
+
+def test_rear_turn_happens_once_per_goal_and_a_refused_turn_drives_on(mission):
+    node,clock = mission
+    node.cfg.update(stop_on_no_route=True,rear_goal_align_angle=2.1)
+    goal = (-1.,0.,0.,'inspect')
+    stuck_behind(node,clock,goal)
+    assert node.rear_turns==1
+    continued = []
+    node.navigate = lambda goal,align=True:continued.append((goal,align))
+    node.state,node.action_kind,node.goal_handle = 'SCAN','align',None
+    node.action_done(False)  # Nav2 refused the turn
+    assert continued==[(goal,False)] and not node.blocked
+    node.state = 'NAVIGATE'
+    stuck_behind(node,clock,goal)  # same goal, parked again: the stall verdict owns it now
+    assert node.state=='NAVIGATE' and node.rear_turns==1
+
+
 def test_look_goal_turns_then_observes_without_marking_a_full_scan(mission):
     node,_ = mission
     node.spin_action = object()

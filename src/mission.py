@@ -67,6 +67,7 @@ class Mission(Node):
                         compact_surface_weight=1.0,
                         separate_final_yaw=False,
                         near_goal_recovery=True,stop_on_no_route=False,no_route_wait=0.0,
+                        rear_goal_align_angle=0.0,rear_goal_stuck_time=2.0,
                         nav_goal_position_tolerance=0.0,settled_arrival_radius=0.0,
                         require_nav2_lifecycle=False,
                         frontier_block_radius=.65,
@@ -595,6 +596,9 @@ class Mission(Node):
             if self.cancel_next == 'FACE_GOAL':
                 self.face_goal()
                 return
+            if self.cancel_next == 'ALIGN':
+                self.turn_to_goal()
+                return
             self.state = self.cancel_next
             self.observe_until = time.monotonic()+self.cfg['observation_dwell']
             return
@@ -608,7 +612,11 @@ class Mission(Node):
             tolerance = max(tolerance,self.cfg.get('settled_arrival_radius',0.))
             success = success and error is not None and error <= tolerance
             self.last_navigation_result['accepted'] = bool(success)
-        if not success:
+        if not success and self.action_kind == 'align' and self.cfg['stop_on_no_route'] and self.goal is not None:
+            # This preset used to drive off without the turn; a refused turn
+            # falls back to exactly that instead of writing the goal off.
+            self.navigate(self.goal,align=False)
+        elif not success:
             if self.goal is not None:
                 self.blocked.append((self.goal[:2],time.monotonic()))
             self.state = 'EXPLORE'
@@ -685,6 +693,19 @@ class Mission(Node):
         msg.pose.pose.orientation.z = math.sin(travel_yaw/2)
         msg.pose.pose.orientation.w = math.cos(travel_yaw/2)
         self.send_action(self.nav,msg,'navigate')
+
+    def turn_to_goal(self):
+        """Turn in place toward the goal, then drive to it without another turn."""
+        pose = self.robot_pose()
+        if pose is None or self.goal is None:
+            self.state,self.last_select = 'EXPLORE',time.monotonic()
+            return
+        heading = math.atan2(self.goal[1]-pose[1],self.goal[0]-pose[0])-pose[2]
+        self.state = 'SCAN'
+        rotation_goal = Spin.Goal()
+        rotation_goal.target_yaw = math.atan2(math.sin(heading),math.cos(heading))
+        rotation_goal.time_allowance.sec = 40
+        self.send_action(self.spin_action,rotation_goal,'align')
 
     def face_goal(self):
         pose = self.robot_pose()
@@ -803,6 +824,28 @@ class Mission(Node):
                 # Same bookkeeping as a Nav2 success, or the frontier is chosen again.
                 self.record_arrival()
                 self.state,self.cancel_next = 'CANCELING','OBSERVE'
+                self.cancel_action()
+                return
+        rear = self.cfg.get('rear_goal_align_angle',0.)
+        if navigating and rear>0 and getattr(self,'rear_turned_goal',None)!=self.goal:
+            # For a goal nearly straight behind, a forward-only controller weighs a
+            # left and a right turn the same and can stand still until the stall
+            # verdict. Only when it actually stands still, turn in place toward the
+            # goal and drive on; once per goal, so a refused turn cannot loop.
+            pose = self.robot_pose()
+            bearing = math.atan2(self.goal[1]-pose[1],self.goal[0]-pose[0])-pose[2]
+            stuck = (abs(math.atan2(math.sin(bearing),math.cos(bearing)))>rear
+                     and np.linalg.norm(np.asarray(self.goal[:2])-pose[:2])>.3
+                     and self.speed<.03 and self.angular_speed<.05)
+            if not stuck:
+                self.rear_stuck_since = None
+            elif getattr(self,'rear_stuck_since',None) is None:
+                self.rear_stuck_since = self.motion_time()
+            elif self.motion_time()-self.rear_stuck_since>=self.cfg.get('rear_goal_stuck_time',2.):
+                self.rear_stuck_since = None
+                self.rear_turned_goal = self.goal
+                self.rear_turns = getattr(self,'rear_turns',0)+1
+                self.state,self.cancel_next = 'CANCELING','ALIGN'
                 self.cancel_action()
                 return
         if navigating and self.cfg.get('translation_stall_timeout',0.)>0:
@@ -1085,6 +1128,7 @@ class Mission(Node):
                     approach_view_samples=len(getattr(self,'approach_views',[])),
                     deferred_targets=sorted(getattr(self,'deferred_targets',())),
                     settled_arrivals=getattr(self,'settled_arrivals',0),
+                    rear_turns=getattr(self,'rear_turns',0),
                     last_navigation_result=self.last_navigation_result,
                     readiness=self.health() if self.state == 'READY' else None,
                     stop_confirmed=self.state == 'FINISHED')
