@@ -914,6 +914,18 @@ def test_parked_aligned_robot_just_outside_tolerance_counts_as_arrived(mission):
     assert node.state=='OBSERVE'
 
 
+def test_settled_frontier_arrival_marks_the_place_visited(mission):
+    node,clock=mission
+    node.cfg['settled_arrival_radius']=.30
+    node.goal=(1.,2.,.5,'frontier')
+    node.visited=[];node.detour_attempts=2
+    node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    node.robot_pose=lambda:np.array([.8,2.,.45])
+    node.tick();clock.now+=2.1;node.tick()
+    assert node.settled_arrivals==1 and node.state=='CANCELING' and node.detour_attempts==0
+    assert len(node.visited)==1 and np.allclose(node.visited[0][0],[.8,2.])
+
+
 @pytest.mark.parametrize('pose,speed,angular',[((.8,2.,1.2),0.,0.),((.5,2.,.5),0.,0.),((.8,2.,.5),.1,0.),((.8,2.,.5),0.,.3)])
 def test_settled_arrival_needs_a_parked_aligned_nearby_robot(mission,pose,speed,angular):
     node,clock=mission
@@ -934,3 +946,13 @@ def test_nav2_arrival_survives_a_centimetre_of_pose_jitter(mission):
     node.robot_pose=lambda:np.array([1.162,2.,0.])
     node.action_done(True)
     assert node.state=='OBSERVE' and node.last_navigation_result['accepted'] and not node.blocked
+
+
+@pytest.mark.parametrize('late,reason',[(3,'time_limit'),(0,'no_safe_route')])
+def test_running_out_of_time_is_not_reported_as_no_route(mission,late,reason):
+    node,_=mission
+    node.cfg.update(stop_on_no_route=True,no_route_wait=0.)
+    node.state='PLANNING';node.route_tail=[]
+    node.plan_future=SimpleNamespace(done=lambda:True,result=lambda:(None,dict(out_of_time_candidates=late)))
+    node.tick()
+    assert node.state=='FINISHING' and node.reason==reason

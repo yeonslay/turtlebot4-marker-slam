@@ -180,7 +180,9 @@ def test_actual_perception_with_ros_images_scan_and_tf(delayed_tf):
     scan.header.frame_id = 'test_laser'
     scan.angle_min,scan.angle_max,scan.angle_increment = -.5,.5,1./180
     scan.range_min,scan.range_max = .1,12.
-    scan.ranges = [2./math.cos(-.5+i/180) for i in range(181)]
+    # 100 px at fx=200 and 0.6 m is a 0.30 m marker, the real target size; a
+    # wall at 2 m would make it 1 m wide and the size gate would reject it.
+    scan.ranges = [.6/math.cos(-.5+i/180) for i in range(181)]
     deadline = time.monotonic()+10
     observations = []
     while time.monotonic() < deadline:
@@ -209,4 +211,5 @@ def test_actual_perception_with_ros_images_scan_and_tf(delayed_tf):
     rclpy.shutdown()
     assert observations, 'No synchronized metric detection through the real ROS pipeline'
     assert observations[-1]['id'] == 7
-    assert observations[-1]['point'][:2] == pytest.approx([2.,0.],abs=.04)
+    assert observations[-1]['point'][:2] == pytest.approx([.6,0.],abs=.04)
+    assert observations[-1]['size'] == pytest.approx(.3,abs=.03)

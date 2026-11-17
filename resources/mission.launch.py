@@ -49,6 +49,15 @@ def launch_setup(context):
     controller = nav['controller_server']['ros__parameters']['FollowPath']
     # MPPI is numerical trajectory optimization, not a learned model.
     controller.update(vx_max=vx,vx_min=0.0,wz_max=wz,visualize=False)
+    engage = tuning.get('goal_heading_engage_distance',0.)
+    if engage:
+        if not 0<engage<=.5:
+            raise ValueError('goal_heading_engage_distance must be in (0, 0.5]')
+        # MPPI turns to the goal heading inside this distance. Without reversing,
+        # a turn begun 0.5 m out can leave the goal beside or behind the robot,
+        # where it parks until a watchdog fires. Engage inside the mission's
+        # settled_arrival_radius so such a park already counts as an arrival.
+        controller['GoalAngleCritic']['threshold_to_consider'] = engage
     # Final yaw is handled by the mission's Spin, after Nav2 releases the goal.
     mission = settings['mission']['ros__parameters']
     depth_topic = mission.get('depth_obstacle_topic','')

@@ -616,13 +616,7 @@ class Mission(Node):
         elif self.action_kind == 'align':
             self.navigate(self.goal,align=False)
         elif self.action_kind == 'navigate':
-            if self.goal[3] != 'detour':
-                self.detour_attempts = 0
-                self.detour_reference_yaw = None
-            if self.goal[3] in ('frontier','detour'):
-                pose = self.robot_pose()
-                if pose is not None:
-                    self.visited.append((pose[:2],time.monotonic()))
+            self.record_arrival()
             if self.cfg['separate_final_yaw']:
                 self.face_goal()
             else:
@@ -639,6 +633,16 @@ class Mission(Node):
                     self.inspected.append((float(pose[0]),float(pose[1]),None))
             self.state = 'OBSERVE'
             self.observe_until = time.monotonic()+self.cfg['observation_dwell']
+
+    def record_arrival(self):
+        """Bookkeeping for a reached goal, by Nav2's verdict or a settled arrival."""
+        if self.goal[3] != 'detour':
+            self.detour_attempts = 0
+            self.detour_reference_yaw = None
+        if self.goal[3] in ('frontier','detour'):
+            pose = self.robot_pose()
+            if pose is not None:
+                self.visited.append((pose[:2],time.monotonic()))
 
     def cancel_action(self):
         if self.goal_handle is not None and not self.cancel_requested:
@@ -796,6 +800,8 @@ class Mission(Node):
             elif self.motion_time()-self.settled_since>=2.:
                 self.settled_since = None
                 self.settled_arrivals = getattr(self,'settled_arrivals',0)+1
+                # Same bookkeeping as a Nav2 success, or the frontier is chosen again.
+                self.record_arrival()
                 self.state,self.cancel_next = 'CANCELING','OBSERVE'
                 self.cancel_action()
                 return
@@ -935,7 +941,10 @@ class Mission(Node):
                     if self.no_route_since is None:
                         self.no_route_since = now
                     if now-self.no_route_since >= self.cfg['no_route_wait']:
-                        self.finish('no_safe_route')
+                        # Places remain but none fits in the time left: that is the
+                        # clock running out, not a blocked robot.
+                        late = self.plan_diagnostic.get('out_of_time_candidates',0)
+                        self.finish('time_limit' if late else 'no_safe_route')
                 elif not self.visited or now-self.visited[-1][1] > 20:
                     self.begin_spin()
             return

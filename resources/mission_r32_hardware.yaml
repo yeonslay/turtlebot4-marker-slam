@@ -68,7 +68,10 @@ mission:
     object_completion_range: 0.0
     frontier_min_gain: 1.5
     retire_stale_frontiers: true
-    translation_stall_timeout: 15.0
+    # Seconds without 0.12 m of travel (twice that while turning) before the goal
+    # is dropped. Shorter than Nav2's 10 s progress check, which only restarts
+    # the same controller on the same goal.
+    translation_stall_timeout: 8.0
     confirmed_box_discount: 1.0
     rgb_candidate_approach: true
     nearby_box_inspection: false
@@ -121,5 +124,8 @@ navigation_tuning:
   ros__parameters:
     max_linear_speed: 0.25
     max_angular_speed: 0.65
+    # MPPI starts turning to the goal heading this close to the goal (vendor
+    # 0.5 m). Keep it below mission.settled_arrival_radius.
+    goal_heading_engage_distance: 0.25
 slam_tuning:
   ros__parameters: {}

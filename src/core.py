@@ -1369,6 +1369,7 @@ def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
         separation[surfaces[:,2:]@seen_walls[:,2:].T<.94]=np.inf
         wall_novelty=np.minimum(separation.min(axis=1),3.)/3.
     options=[]
+    out_of_time=0
     for goal in inspections+frontiers:
         if goal[3] == 'look' and not allow_look:
             continue
@@ -1379,6 +1380,7 @@ def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
         turning+=abs(math.atan2(math.sin(goal[2]-bearing),math.cos(goal[2]-bearing)))
         cost=8.+distance/.15+turning/.5
         if cost+10.>remaining:
+            out_of_time+=1
             continue
         visible=visible_surface_patches(grid,surfaces,goal[:3],max_range)&~covered&available
         gain=0. if goal[3]=='look' else mapping_gain(grid,goal[:2],occluders)
@@ -1395,7 +1397,7 @@ def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
         score=reward/(cost+5.*repeats)+.09*novelty
         options.append((score,goal,gain,visible,distance,cost,wall_views,object_faces,visual_reward,novelty))
     diagnostic.update(selection_policy='simple_global',score_version='wall_region_utility',frontier_candidates=len(frontiers),
-        surface_candidates=len(inspections),feasible_candidates=len(options),
+        surface_candidates=len(inspections),feasible_candidates=len(options),out_of_time_candidates=out_of_time,
         reachable_surface_samples=int(available.sum()),observed_surface_samples=int((covered&available).sum()))
     if not options:
         return None,diagnostic
