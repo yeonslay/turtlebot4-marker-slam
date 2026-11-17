@@ -58,6 +58,16 @@ def launch_setup(context):
         # where it parks until a watchdog fires. Engage inside the mission's
         # settled_arrival_radius so such a park already counts as an arrival.
         controller['GoalAngleCritic']['threshold_to_consider'] = engage
+    align = tuning.get('path_align_weight')
+    if align is not None:
+        if not 0<=align<=14:
+            raise ValueError('path_align_weight must be in [0, 14]')
+        # PathAlignCritic scores a parked trajectory as lying exactly on the plan.
+        # When the plan bends away from the heading of this slow, forward-only
+        # robot, every forward sample leaves the plan and the controller settles
+        # on zero velocity until a watchdog fires. Replaying recorded freezes into
+        # controller_server: the vendor 14 stayed at zero in 3/3, 3 drove off in 3/3.
+        controller['PathAlignCritic']['cost_weight'] = float(align)
     # Final yaw is handled by the mission's Spin, after Nav2 releases the goal.
     mission = settings['mission']['ros__parameters']
     depth_topic = mission.get('depth_obstacle_topic','')

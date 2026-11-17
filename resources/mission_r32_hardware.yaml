@@ -127,5 +127,8 @@ navigation_tuning:
     # MPPI starts turning to the goal heading this close to the goal (vendor
     # 0.5 m). Keep it below mission.settled_arrival_radius.
     goal_heading_engage_distance: 0.25
+    # MPPI PathAlignCritic weight (vendor 14). At 14 this forward-only robot
+    # froze where the plan bends away from its heading; see README.
+    path_align_weight: 3.0
 slam_tuning:
   ros__parameters: {}
