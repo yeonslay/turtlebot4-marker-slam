@@ -1,26 +1,32 @@
 # TurtleBot4 SLAM · 마커 탐색
 
-Ubuntu 24.04 / ROS 2 Jazzy에서 온라인 SLAM으로 지도를 만들며 ArUco 마커 3개를
-탐지·접근하고 ID·좌표를 저장합니다. 학습 모델이나 사전 정답 지도를 사용하지 않습니다.
+TurtleBot4가 처음 보는 공간을 스스로 돌아다니며 지도를 만들고, 벽이나 상자에 붙은 ArUco 마커
+3개를 찾아 다가간 뒤, 지도와 마커 ID·좌표를 저장합니다. Ubuntu 24.04 / ROS 2 Jazzy에서 동작하며
+학습 모델이나 미리 만든 지도, 정답 마커 위치를 쓰지 않습니다.
 
-처음 사용하는 경우 [clone·빌드](#빌드테스트) → [r32 실기 실행](#실기-실행-r32) 순서로
-진행합니다. 구현 방식은 [현재 탐색 로직](#현재-탐색-로직-r32)에서 확인할 수 있습니다.
+- **현재 정책:** r32 실기 설정 [`resources/mission_r32_hardware.yaml`](resources/mission_r32_hardware.yaml)
+- **검증:** 무작위 배치 시뮬레이션과 TurtleBot4 실기 주행(2026-11-18)
+- 처음이라면 [빌드](#빌드) → [실기 실행](#실기-실행) 순서로 진행합니다. 원리는 [동작 방식](#동작-방식)에 있습니다.
 
-## 구현 구조
+```mermaid
+flowchart LR
+    L[2D 라이다] --> S[SLAM Toolbox<br/>점유 격자 지도]
+    O[오도메트리] --> S
+    S --> P[다음 목표 선택<br/>core.py]
+    C[RGB 카메라] --> A[ArUco 인식<br/>perception.py]
+    L --> A
+    A --> R[마커 등록·확정<br/>mission.py]
+    R --> P
+    P --> N[Nav2<br/>NavFn + MPPI]
+    N --> B[TurtleBot4]
+    S --> W[지도·좌표 저장<br/>recorder.py]
+    R --> W
+```
 
-- `src/`: 탐색·주행·마커 인식·기록, 환경 생성·실험·평가 및 테스트
-- `resources/`: 미션·환경 설정, ROS launch, RViz, Dockerfile
-- `script/`: 컨테이너 시뮬레이션 실행·검증 스크립트
-- `package.xml`, `setup.py`, `setup.cfg`: ROS 패키지 등록·빌드 설정
+## 빌드
 
-`resources/osp_project`는 빈 파일이지만 ROS 패키지 등록에 필요합니다.
-교안·인쇄 자료·실험 보고서(`docs/`, `VALIDATION.md`), 실험 결과(`run/`),
-배포본(`releases/`), 보관본(`archive/`)은 로컬에만 보관하며 Git에서 제외합니다.
-
-## 빌드·테스트
-
-ROS 2 Jazzy가 설치된 Ubuntu 24.04에서 실행합니다. 새 컴퓨터에서는 저장소에 접근 권한이
-있는 GitHub 계정으로 기본 브랜치 main을 받아 프로젝트 루트로 이동합니다.
+ROS 2 Jazzy가 설치된 Ubuntu 24.04에서 실행합니다. 비공개 저장소이므로 접근 권한이 있는 GitHub
+계정으로 기본 브랜치 `main`을 받습니다.
 
 ```bash
 git clone https://github.com/yeonslay/turtlebot4-marker-slam.git
@@ -46,39 +52,33 @@ source run/install/setup.bash
 ROS_DOMAIN_ID=86 python3 -m pytest -q
 ```
 
-시뮬레이션은 `resources/Dockerfile`의 Jazzy 환경을 사용합니다. `script/`는
-프로젝트가 `/work`로 마운트된 컨테이너를 전제로 합니다. 실행은 A6000 GPU 0을
-사용하며, 시뮬레이션 ROS 도메인 85와 테스트 도메인 86을 분리합니다.
+## 실기 실행
 
-## 실기 실행 (r32)
+### 1. 연결 확인
 
-`resources/mission_r32_hardware.yaml`은 시뮬레이션에서 검증한 r32 탐색·주행 설정을
-사용하며, 제한 시간 600초는 실기에서 실제 경과 시간으로 계산합니다. 실제 로봇에서의
-센서 연결과 주행 검증은 현장에서 진행합니다.
+로봇과 PC의 `ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION`, 시스템 시간을 맞추고 `ros2 topic list -t`로
+`/scan`, `/odom`, `/oakd/rgb/preview/image_raw`, `/oakd/rgb/preview/camera_info`를 확인합니다.
+토픽 이름이 다르면 r32 YAML에서 실제 이름으로 바꿉니다. 마커는 RGB에 보여야 하고, 마커가 붙은 면을
+2D 라이다가 관측할 수 있어야 합니다(라이다 거리로 마커 위치를 계산합니다).
 
-위 빌드를 마친 뒤 프로젝트 루트에서 실행합니다. 로봇과 PC의 `ROS_DOMAIN_ID`,
-`RMW_IMPLEMENTATION`, 시스템 시간을 맞추고 `ros2 topic list -t`로 `/scan`, `/odom`,
-`/oakd/rgb/preview/image_raw`, `/oakd/rgb/preview/camera_info`를 확인합니다. 로봇의
-카메라·라이다 토픽 이름이 다르면 r32 YAML에서 실제 이름에 맞춥니다. RGB에서 마커가
-보이고 2D 라이다가 마커 부착면을 관측할 수 있어야 합니다.
+### 2. 사전 점검
 
-출발 전에 로봇을 정지시킨 상태에서 사전 점검을 실행합니다. 시뮬레이션에서는 성립하지만
-실기에서는 달라질 수 있는 조건(시계·지연, 정지 시 오도메트리 잡음, 라이다 무효 빔, 카메라 보정,
-마커 검출 가능 거리, 위험 감지)을 확인하며, `FAIL`은 임무가 시작되지 않거나 멈추는 조건입니다.
-`--marker-size`에는 인쇄한 마커의 검은 사각형 한 변 길이(m)를 넣습니다.
+로봇을 세운 상태에서 실행합니다. 시뮬레이션에서는 성립하지만 실기에서 달라질 수 있는 조건(시계·지연,
+정지 시 오도메트리 잡음, 라이다 무효 빔, 카메라 보정, 마커 검출 거리, 위험 감지)을 확인하며,
+`FAIL`은 임무가 시작되지 않거나 멈추는 조건입니다. `--marker-size`에는 인쇄한 마커의 검은 사각형
+한 변 길이(m)를 넣습니다.
 
 ```bash
 python3 script/preflight.py --config resources/mission_r32_hardware.yaml --marker-size 0.15
 ```
 
-점검이 마커 검출 거리가 `camera_observation_range`보다 짧다고 보고하면 r32 YAML의
-`marker_size`에 같은 값을 넣습니다. 그러면 관측 거리와 접근 거리를 실제 카메라가 마커를
-측정할 수 있는 거리 이내로 줄입니다. `health_grace`(기본 10초) 동안의 센서 끊김은 임무를
-끝내지 않고 제자리에서 기다린 뒤 재개하며, 범퍼·낙하 등 위험 감지는 즉시 정지합니다.
-도크는 라이다보다 낮아 보이지 않으므로 도크에서 0.5m 이상 떨어진 곳에서 출발합니다.
+점검이 마커 검출 거리가 `camera_observation_range`보다 짧다고 보고하면 r32 YAML의 `marker_size`에
+같은 값을 넣습니다. 그러면 관측·접근 거리가 카메라가 그 마커를 실제로 측정할 수 있는 거리 안으로 줄어듭니다.
 
-도크에서 나온 로봇을 지정된 출발 위치에 정지시킵니다. 이 launch가 새 SLAM과 Nav2를
-시작하므로 같은 ROS 도메인에 이미 실행 중인 SLAM·Nav2가 있다면 종료합니다.
+### 3. 실행
+
+도크는 라이다보다 낮아 보이지 않으므로 도크에서 0.5m 이상 떨어진 출발 위치에 로봇을 세웁니다.
+이 launch가 새 SLAM과 Nav2를 시작하므로, 같은 ROS 도메인에 이미 실행 중인 SLAM·Nav2는 종료합니다.
 
 ```bash
 source /opt/ros/jazzy/setup.bash
@@ -89,13 +89,11 @@ ros2 launch osp_project mission.launch.py \
   use_sim_time:=false bringup:=true rviz:=true
 ```
 
-같은 프로젝트 루트와 ROS 환경을 설정한 두 번째 터미널에서 준비 상태를 확인합니다. 아래 세 명령의 결과가
-각각 `active [3]`, `success=True`, `state: READY`와 `readiness: null`이면 시작합니다.
-준비가 안 됐다면 상태 메시지를 확인하고 로봇을 정지 상태로 둡니다.
+두 번째 터미널(같은 프로젝트 루트와 ROS 환경)에서 준비 상태를 확인합니다. 결과가 각각 `active [3]`,
+`success=True`, `state: READY`와 `readiness: null`이면 시작합니다. 준비가 안 됐으면 상태 메시지를
+확인하고 로봇을 세워 둡니다.
 
 ```bash
-source /opt/ros/jazzy/setup.bash
-source run/install/setup.bash
 ros2 lifecycle get /slam_toolbox
 ros2 service call /lifecycle_manager_navigation/is_active std_srvs/srv/Trigger '{}'
 ros2 topic echo /osp/status --once --qos-durability transient_local
@@ -105,77 +103,230 @@ ros2 topic echo /osp/status --once --qos-durability transient_local
 ros2 service call /osp/start std_srvs/srv/Trigger '{}'
 ```
 
-마커 3개를 확인·접근하거나 600초가 지나면 자동 종료합니다. 일찍 끝내려면 아래 정지
-서비스를 호출하고, `/osp/status`에서 `FINISHED`와 `stop_confirmed: true`를 확인한 뒤
-launch를 종료합니다. 새 실험은 출발 위치에서 정지한 뒤 launch부터 다시 시작합니다.
+마커 3개를 확정·접근하거나 600초(실제 경과 시간)가 지나면 스스로 멈춥니다. 일찍 끝내려면 정지
+서비스를 호출하고, `/osp/status`에서 `FINISHED`와 `stop_confirmed: true`를 확인한 뒤 launch를
+종료합니다. 새 시도는 출발 위치에서 launch부터 다시 시작합니다.
 
 ```bash
 ros2 service call /osp/stop std_srvs/srv/Trigger '{}'
 ros2 topic echo /osp/status --once --qos-durability transient_local
 ```
 
-RViz에서 확정된 마커를 지도 위에 확인할 수 있습니다. `run/r32_hardware/<run_id>/latest.json`의
-`snapshot`이 최종 저장 폴더를 가리킵니다. 그 폴더의 `map.pgm`, `map.yaml`, `markers.csv`가
-지도와 마커 ID·좌표입니다. `markers.csv`의 좌표는 `map` 프레임 기준 미터 단위입니다.
+### 4. 결과
 
-실기 r32는 실행별 `drive_bag/`에 RGB·깊이 영상, 라이다, 오도메트리·IMU, 속도 명령,
-바퀴 출력, 충돌 감시 상태, 경로·비용 지도·TF를 함께 기록합니다. 발행되지 않는 토픽은
-샘플이 없으므로 `ros2 bag info`의 메시지 수를 확인합니다. ROS 환경에서 아래 명령으로
-같은 실행 폴더의 `review/`에 영상과 시간순 센서 표를 만듭니다.
+- RViz에서 확정된 마커를 지도 위에 볼 수 있습니다.
+- `run/r32_hardware/<run_id>/latest.json`의 `snapshot`이 최종 저장 폴더를 가리킵니다. 그 폴더의
+  `map.pgm`, `map.yaml`이 지도이고, `markers.csv`가 마커 ID와 `map` 프레임 좌표(m)입니다.
+- 실행별 `drive_bag/`에 RGB·깊이 영상, 라이다, 오도메트리·IMU, 속도 명령(`cmd_vel_nav` →
+  `cmd_vel_smoothed` → `cmd_vel`), 충돌 감시 상태, 경로, 비용 지도, TF가 함께 기록됩니다. 아래 명령은
+  같은 실행 폴더의 `review/`에 영상과 시간순 센서 표를 만듭니다.
 
 ```bash
 python3 script/review_drive.py run/r32_hardware/<run_id>/drive_bag
 ```
 
-기본 설정은 깊이 장애물 입력을 쓰지 않으므로 스테레오 스트림 없이 출발할 수 있습니다. 깊이를
-켠 경우에만, 로봇 재부팅으로 카메라가 RGB 전용 모드로 돌아가면 로봇을 정지시킨 상태에서 같은
-ROS 도메인으로 `python3 script/enable_oakd_depth.py`를 실행한 뒤 r32를 준비합니다.
+기본 설정은 깊이 장애물 입력을 쓰지 않으므로 스테레오 스트림 없이 출발할 수 있습니다. 깊이를 켠
+경우에만, 로봇 재부팅으로 카메라가 RGB 전용 모드로 돌아가면 로봇을 세운 상태에서 같은 ROS 도메인으로
+`python3 script/enable_oakd_depth.py`를 실행한 뒤 준비합니다.
 
-## 현재 탐색 로직 (r32)
+## 동작 방식
 
-로봇은 **주행하면서 지도를 갱신하고, 아직 보지 않은 곳을 고른 뒤, 마커를 발견하면
-접근·측정**합니다. 이 흐름을 마커 세 개에 접근하거나 제한 시간에 도달할 때까지 반복합니다.
+로봇은 **움직이며 지도를 넓히고, 아직 못 본 곳 중 가장 효율 좋은 한 곳을 골라 가서 멈춰 보고,
+마커가 보이면 다가가 측정**합니다. 이 순환을 마커 3개를 확정·접근하거나 600초가 될 때까지 반복합니다.
 
-| 단계 | 사용하는 방식 | 구현 |
+### 상태 흐름
+
+```mermaid
+stateDiagram-v2
+    [*] --> READY
+    READY --> EXPLORE: /osp/start
+    EXPLORE --> PLANNING: 2초 간격
+    PLANNING --> NAVIGATE: 목표 있음
+    PLANNING --> SCAN: 제자리 관측 목표
+    PLANNING --> EXPLORE: 목표 없음
+    NAVIGATE --> OBSERVE: 도착
+    NAVIGATE --> CANCELING: 새 마커, 정체, 뒤쪽 교착 등
+    CANCELING --> OBSERVE
+    CANCELING --> EXPLORE
+    CANCELING --> SCAN: 목표 쪽으로 회전
+    SCAN --> NAVIGATE
+    SCAN --> OBSERVE
+    OBSERVE --> EXPLORE: 2초 관측 후
+    EXPLORE --> FINISHING: 마커 3개 또는 600초
+    FINISHING --> FINISHED: 정지 확인
+```
+
+종료 조건(마커 3개, 600초, 갈 곳 없음, 센서 이상)은 어느 상태에서든 확인합니다.
+
+### 다음 목표 고르기
+
+목표는 지금까지 쌓인 SLAM 지도 전체에서 고르며, 목표 하나가 끝날 때마다 새로 고릅니다(이동 중에는
+목표를 바꾸지 않고, Nav2가 같은 목표로 경로만 1초마다 다시 계산합니다). 우선순위는 다음과 같습니다.
+
+1. **찾았지만 아직 확정·접근하지 못한 마커:** 마커에서 0.75~1.6m, 시야가 막히지 않고 처음 본 쪽과
+   같은 방향인 위치로 갑니다.
+2. **전체 후보 점수 비교:** 후보는 카메라가 아직 못 본 벽·상자 면을 볼 수 있는 위치(면에서 1.8 / 1.2 /
+   0.9m)와 미지 영역의 경계(frontier)입니다.
+   - 점수 = 보상 ÷ (예상 시간 + 최근 방문 벌점) + 새 벽 구역 가산점
+   - 보상: 새 벽 면 2점, 상자 면 최대 6√2점, 새로 드러날 미지 면적(최대 3m²) × 0.4
+   - 예상 시간: 8 + 경로 길이/0.15 + 회전량/0.5 (초)
+   - 남은 시간 안에 못 가는 후보는 뺍니다.
+3. **후보가 없으면** 주변으로 짧게 우회합니다(오른쪽 우선, 최대 3번).
+4. **그래도 없으면** 4초 기다린 뒤 끝냅니다(`no_safe_route`, 남은 시간 부족이면 `time_limit`).
+
+후보는 SLAM 지도에서 0.3m 여유를 두고 갈 수 있어야 하고, Nav2 전역 비용 지도에서도 로봇과 연결돼 있어야
+보냅니다. 막힌 목표 주변은 180초 동안 후보에서 뺍니다.
+
+### 이동
+
+Nav2(TurtleBot4 기본 설정)를 쓰며, 실기 설정에서 아래 값을 바꿉니다.
+
+| 항목 | 값 | 이유 |
 |---|---|---|
-| 지도 작성 | SLAM Toolbox가 2D 라이다와 오도메트리로 점유 격자 지도와 지도상 로봇 자세를 만듭니다. | [ROS launch](resources/mission.launch.py) |
-| 탐색 목표 선택 | 미지 영역의 경계와 미관측 벽·상자 면을 볼 수 있는 위치를 점수로 비교합니다. 안전하게 도달 가능한 후보를 골라 Nav2에 넘깁니다. | [목표 선택](src/core.py), [미션 제어](src/mission.py) |
-| 주행 | 검증한 Jazzy 설정에서 Nav2의 NavFn이 전역 경로를 만들고 MPPI가 주변 장애물을 고려해 속도 명령을 계산합니다. | [ROS launch](resources/mission.launch.py) |
-| 마커 측정 | OpenCV ArUco Original로 RGB의 ID와 방향을 읽습니다. 카메라 방향과 라이다가 본 부착면을 맞춰 거리를 얻고, ROS 좌표 변환으로 지도상 위치를 계산합니다. | [마커 인식](src/perception.py) |
-| 결과 저장 | 확정된 마커를 RViz에 표시하고 지도와 마커 좌표를 저장합니다. | [기록](src/recorder.py), [저장 형식](src/storage.py) |
+| 최대 속도 | 0.25 m/s, 0.65 rad/s | 시험 안전 한계(launch가 0.30 / 0.8 초과를 거부) |
+| 후진 | 하지 않음 (`vx_min: 0`) | 카메라가 앞만 봄 |
+| 장애물 팽창 | 0.45m | |
+| 전역 경로 | NavFn, 미지 영역 통과 금지 | |
+| 도착 판정 | 위치 0.15m, 방향 0.25 rad | |
+| 도착 방향 맞추기 시작 | 목표 0.25m 안 (`goal_heading_engage_distance`) | 0.5m에서 먼저 돌면 목표가 옆·뒤에 남아 섬 |
+| 경로 정렬 가중치 | 3 (`path_align_weight`, 기본 14) | 14에서는 휜 경로 앞에서 제자리에 섬 |
+| 깊이 장애물 | 끔 (`depth_obstacle_topic: ''`) | 깊이 이상치가 비용 지도를 막음 |
 
-r32는 **관측·지도 확장 보상 ÷ 이동·회전·최근 방문 비용 + 벽 구역 가산점**으로 다음
-목표를 고릅니다. 보상에는 카메라가 아직 관측하지 않은 면이 들어가고, 가산점은 이미 본
-벽 구역과 멀리 떨어진 새 벽을 살피도록 돕습니다. 막힌 목표는 잠시 후보에서 제외합니다.
+### 이동 중 감시 규칙
 
-실기 설정은 라이다(깊이를 켠 경우 스테레오 깊이 포함)를 반영한 Nav2 비용 지도에서 출발점과 연결된 목표만
-전송합니다. 일반 탐색 목표가 없으면 로봇 주변의 짧은 우회 목표를 찾습니다. 처음 우회하는
-방향 기준 오른쪽을 우선하며, 오른쪽이 막히면 다른 방향도 확인합니다. 이동 없이 제자리
-관측 회전을 두 번 시도한 뒤에는 다른 이동 목표를 찾습니다. Nav2는 주행 중 경로를 다시
-계산하며, 연결된 목표를 찾지 못하면 미션을 정지합니다.
+| 상황 | 처리 |
+|---|---|
+| 처음 보는 마커 ID가 보임 | 즉시 멈추고 측정 |
+| 같은 ID 방향이 3프레임 연속 보임 | 그 방향으로 0.4 / 0.25m씩 짧게 다가감(최대 4번, 35초) |
+| 목표 0.30m 안에서 방향을 맞추고 2초 정지 | 도착으로 인정 |
+| 목표가 120° 넘게 뒤에 있는 채로 2초 정지 | 취소 후 목표 쪽으로 제자리 회전, 다시 출발(목표당 1번) |
+| 8초 동안 0.12m도 못 감(회전 중이면 16초) | 목표를 막힘 처리하고 다시 고름 |
+| 가던 frontier가 이미 밝혀짐 | 취소하고 다시 고름 |
+| 같은 마커에 3번 다가가도 다시 안 보임 | 그 마커를 미루고 다른 곳부터 탐색 |
 
-마커 방향만 보이면 안전한 빈 공간으로 짧게 이동해 다시 봅니다. 정지 상태에서 같은 ID의
-일관된 거리·위치 표본이 5개 이상 모이면 좌표를 확정하고, 마커가 실제로 관측되는 상태에서
-1.9m 이내에 들어오면 접근 완료로 기록합니다. 위치 정확도는 관측 당시 SLAM 자세에 영향을
-받습니다.
+### 마커 측정과 확정
 
-시뮬레이션에서 고정 배치 B·C·D는 9회 모두 탐지·접근과 저장을 완료했습니다. 새 배치 네
-곳 중 세 곳에서 첫 정상 주행을 완료했고, 남은 한 곳은 주행 정체로 실패한 뒤 같은 설정의
-재실행에서 성공했습니다. 실기 설정은 현장 검증용입니다.
+- OpenCV ArUco ORIGINAL로 RGB에서 ID를 찾습니다(최대 초당 8프레임).
+- 마커 중심 방향의 카메라 광선이 라이다 점과 만나는 곳을 마커 위치로 보고, TF로 지도 좌표를 얻습니다.
+- 그 거리로 계산한 마커 한 변이 0.45m를 넘으면 버립니다(상자 면이 마커로 읽히는 경우).
+- 위치는 로봇이 0.5초 이상 멈춘 상태에서만 모읍니다. 표본 5개 이상 중 80%가 중앙값 0.2m 안에 있으면
+  **확정**, 확정 후 1.9m 안에서 실제로 다시 보이면 **접근 완료**입니다.
+- 카메라가 본 면은 멈춰 있거나 천천히 직진할 때 연속 3프레임이 같은 면을 볼 때만 "본 면"으로 기록합니다.
 
-## 설정 파일
+### 안전과 종료
 
-- `mission.yaml`: 기존 기본 설정
-- `mission_r32_hardware.yaml`: 위 실기 절차에서 지정하는 r32 설정
-- `mission_r14_candidate.yaml`: 기존 r14 비교용 설정
-- `demo_boxes_walls.yaml`: 벽·상자 마커 실험 환경
-- `demo_simulation.yaml`: 사진·도면 기반 방·책상 환경
-- `experiments.yaml`: 고정 seed별 재현 조건
+- 센서가 끊기면 최대 10초(`health_grace`) 제자리에서 기다리고, 범퍼·낙하 감지는 즉시 멈춥니다.
+- 시작할 때 로봇이 지도 원점(0.3m, 0.25 rad 이내)에 정지해 있어야 합니다.
+- 끝날 때 로봇이 멈춘 것을 확인한 뒤 지도와 마커 좌표를 저장합니다.
 
-실기 설정 자체는 `bw_r32hw_b_preset`, `bw_r32hw_c_preset`, `bw_r32hw_d_preset`으로 시뮬레이션에서
-검증합니다. `mission_config`로 r32 실기 YAML을 그대로 쓰고 제한 시간만 시뮬레이션 시간으로 재며,
-`script/sim_depth_relay.py`가 시뮬레이션 깊이 영상을 실기 토픽 이름으로 중계합니다. 시뮬레이션
-깊이에는 잡음이 없으므로 이 시험은 배선과 경로 선택을 검증할 뿐 실제 스테레오 잡음은 검증하지 않습니다.
+## 실기 설정 주요 값
+
+[`mission_r32_hardware.yaml`](resources/mission_r32_hardware.yaml)에서 조정합니다.
+
+| 값 | 기본 | 뜻 |
+|---|---|---|
+| `duration` | 600 | 제한 시간(초). 실기는 실제 경과 시간(`mission_time_source: steady`) |
+| `marker_size` | 0 | 인쇄한 마커 한 변(m). 넣으면 관측·접근 거리를 카메라 한계로 줄임 |
+| `camera_observation_range` / `surface_standoff` | 2.4 / 1.8 | 면을 "봤다"고 칠 거리 / 관측 위치까지 거리(m) |
+| `confirmation_hits` / `observation_dwell` | 5 / 2.0 | 확정에 필요한 표본 수 / 도착 후 관측 시간(초) |
+| `settled_arrival_radius` | 0.30 | 정지 도착으로 인정할 거리(m) |
+| `translation_stall_timeout` | 8.0 | 정체로 볼 시간(초) |
+| `rear_goal_align_angle` / `rear_goal_stuck_time` | 2.1 / 2.0 | 뒤쪽 목표 회전 기준 각도(rad) / 정지 시간(초) |
+| `stationary_look_limit` | 2 | 이동 없이 제자리 관측을 허용할 횟수 |
+| `stop_on_no_route` / `no_route_wait` | true / 4.0 | 갈 곳이 없을 때 끝내기 / 기다릴 시간(초) |
+| `depth_obstacle_topic` | `''` | 깊이 장애물 입력(끔). 켜려면 `/osp/depth_obstacles` |
+| `navigation_tuning.max_linear_speed` / `max_angular_speed` | 0.25 / 0.65 | 최대 속도 |
+| `navigation_tuning.goal_heading_engage_distance` | 0.25 | MPPI가 도착 방향을 맞추기 시작하는 거리(m) |
+| `navigation_tuning.path_align_weight` | 3.0 | MPPI 경로 정렬 가중치 |
+
+## 시뮬레이션 검증
+
+시뮬레이션은 [`resources/Dockerfile`](resources/Dockerfile)의 Jazzy 이미지와 Gazebo를 쓰며, 실기 YAML을
+그대로 쓰고 제한 시간만 시뮬레이션 시간으로 잽니다. 실행 스크립트는 A6000 서버 호스트에서 돌며, 프로젝트가
+`/work`로 마운트된 GPU 0 컨테이너 `osp-jazzy-gpu0`을 씁니다.
+
+```bash
+docker build -t osp-jazzy:local -f resources/Dockerfile resources
+docker create --name osp-jazzy-gpu0 --gpus '"device=0"' --shm-size 2g -v "$PWD":/work osp-jazzy:local sleep infinity
+docker start osp-jazzy-gpu0
+docker exec osp-jazzy-gpu0 bash script/validate_server.sh
+```
+
+```bash
+bash script/run_trial.sh rnd_a_s6101
+```
+
+시험 정의는 [`resources/experiments.yaml`](resources/experiments.yaml)에 있습니다. `rnd_*`는 장애물 위치·방향과
+마커 배치를 seed로 바꾼 무작위 배치입니다. `rnd_d_*`는 마커를 0.6배로 줄인 배치이고, `_capped`는 여기에
+`marker_size: 0.12`를 넣어 관측 거리를 줄인 설정입니다.
+
+경로 정렬 가중치 3을 적용한 뒤 무작위 배치 6종(6101, 6102, 6201, 6301, 6302, 6402 capped)을 15회
+돌린 결과입니다(2026-11-17~18). 이 중 6회는 뒤쪽 목표 회전을 넣기 전이지만, 그 회전은 이후 9회에서 한
+번도 발동하지 않아 동작은 같습니다.
+
+| 항목 | 결과 |
+|---|---|
+| 마커 3/3 확정·접근 | 15회 중 12회 (실패 3회는 작은 마커 6402 2회와 6302 1회, 모두 시간 초과) |
+| 범퍼 접촉 | 0회 |
+| 3초 넘는 제자리 정지(목표가 0.4m 넘게 남은 상태) | 1회 8초 (목표가 바로 뒤에 있던 경우, 이후 뒤쪽 목표 회전 추가) |
+| 성공한 실행의 완료 시간 | 172~532초 |
+
+같은 seed라도 첫 목표부터 경로가 갈라져 완료 시간이 2배까지 차이 납니다. seed별 1회 결과로 작은 정책
+차이를 판단하지 않습니다.
+
+## 알려진 한계
+
+- **탐색은 매번 다음 한 곳만 고릅니다.** 근처를 지나가도 카메라가 다른 쪽을 보면 그 면을 보지 못하고,
+  작은 마커(0.12m, 1.7m 안에서만 읽힘)는 시간 안에 못 찾을 때가 있습니다.
+- **경로를 느슨하게 따라갑니다.** 경로 정렬 가중치를 낮춘 뒤 계획 경로에서 벗어난 거리가 p95 약 0.15m,
+  최대 0.34m입니다. 좁은 문에서는 지켜봐야 합니다.
+- **라이다 높이 아래 낮은 장애물은 피하지 못합니다**(깊이 입력 끔). 후진하지 않습니다.
+- **갈 곳이 없으면 4초 뒤 끝납니다.** 사람이 잠시 길을 막는 상황에서 일찍 끝날 수 있습니다(시뮬레이션으로
+  검증할 수 없음, 20초 정도로 늘리는 것을 고려).
+- **뒤쪽 목표 회전**(취소 → 회전 → 재출발)은 시뮬레이션에서 필요할 만큼 멈춘 적이 없어 단위 테스트로만
+  확인했습니다. 실기에서 일어나면 `/osp/status`의 `rear_turns`가 늘어납니다.
+- **시뮬레이션의 미션 시간은 실기보다 짧게 나옵니다.** 목표 시간 제한·관측 대기·재계획 간격은 벽시계로
+  재는데, 시뮬레이션은 실시간의 약 0.43배로 돕니다.
+- 마커 위치 정확도는 관측 당시 SLAM 자세 정확도를 따릅니다.
+
+## 저장소 구조와 개발
+
+| 경로 | 내용 |
+|---|---|
+| [`src/mission.py`](src/mission.py) | 미션 상태 기계, 감시 규칙, Nav2 액션 |
+| [`src/core.py`](src/core.py) | 지도 처리, 목표 후보와 점수, 마커 등록·확정 |
+| [`src/perception.py`](src/perception.py) | ArUco 인식, 라이다 거리, 지도 좌표 |
+| [`src/recorder.py`](src/recorder.py), [`src/drive_evidence.py`](src/drive_evidence.py), [`src/storage.py`](src/storage.py) | RViz 표시, 지도·좌표 저장, 주행 bag 기록 |
+| [`src/origin.py`](src/origin.py), [`src/depth_obstacles.py`](src/depth_obstacles.py) | 출발점 고정, 깊이 장애물(선택) |
+| `src/sim_world.py`, `demo_room.py`, `evaluate_sim.py`, `experiments.py`, `capture_*.py`, `probe.py` | 시뮬레이션 환경 생성·실행·평가 |
+| `src/test_*.py` | 단위 테스트(`test_core`, `test_mission`)와 ROS 통합 테스트(`test_ros`) |
+| [`resources/`](resources) | launch, 미션·환경 설정, 시험 정의, Nav2 BT, RViz, Dockerfile |
+| [`script/`](script) | 사전 점검, 주행 기록 확인, 시뮬레이션 실행·검증 |
+
+`resources/osp_project`는 빈 파일이지만 ROS 패키지 등록에 필요합니다. 실험 결과(`run/`), 교안·보고서
+(`docs/`, `VALIDATION.md`), 배포본·보관본은 Git에서 제외합니다. LF 줄바꿈과 셸 실행 권한을 유지하고,
+영상·로그·ZIP은 커밋하지 않습니다. 변경은 브랜치에서 테스트한 뒤 `main`에 합칩니다.
+
+## 변경 기록
+
+r32 실기 설정의 주요 변경입니다. 근거는 아래 접힌 기록에 있습니다.
+
+| 날짜 | 커밋 | 변경 |
+|---|---|---|
+| 11-15 | `4737514` | 시뮬레이션 전용 가정 제거: 센서 끊김 대기(`health_grace`), 마커 크기로 관측 거리 제한, 사전 점검 스크립트 |
+| 11-15 | `6fcab25` | 제자리 회전 중에는 정체로 보지 않음(최대 2배 시간까지) |
+| 11-15 | `692ac0d`, `f85e4fa` | 깊이 장애물 입력을 선택 사항으로 하고 기본은 라이다만 사용 |
+| 11-16 | `71e7cf9` | 무작위 배치 시험 추가, 정체 판정을 시뮬레이션 시간으로 계산 |
+| 11-16 | `b5fa1c0` | 0.45m 넘는 마커 검출 버림, 다시 안 보이는 마커 접근 횟수 제한 |
+| 11-16 | `a13fc3b` | 목표 근처에 멈춰 방향을 맞춘 로봇은 도착으로 인정 |
+| 11-17 | `cabeb29` | 도착 방향 맞추기를 0.25m 안으로, 정체 판정 8초, 시간 초과 종료 사유 구분 |
+| 11-17 | `0b4f855` | MPPI 경로 정렬 가중치 14 → 3 |
+| 11-18 | `1dd5158` | 뒤쪽 목표에서 멈추면 제자리 회전 후 재출발 |
+
+<details>
+<summary>개선 기록 상세 (2026-11-15 ~ 11-17)</summary>
+
+### 실기 설정 첫 시뮬레이션과 회전 중 정체 (2026-11-15)
 
 2026-11-15 A6000 GPU0에서 실기 설정을 두 번 돌렸습니다. 시간은 시뮬레이션 ROS 시간입니다.
 
@@ -293,8 +444,10 @@ seed별 1회라 성공 수와 시간 차이는 경로 운의 영향이 큽니다
   실시간의 약 0.43배로 도는 시뮬레이션에서는 시뮬레이션 시간으로 절반 이하가 되어 시뮬레이션의
   미션 시간이 실기보다 짧게 나옵니다.
 
+</details>
+
 <details>
-<summary>이전 실험 기록과 Git 관리</summary>
+<summary>이전 정책 실험 기록 (r14 ~ r32, 2026-11-06 ~ 11-08)</summary>
 
 ## r14 재시험 기록 (2026-11-06)
 
@@ -437,26 +590,6 @@ r26 후보 Jazzy164개, 복원 후163개 테스트 통과. 기본 재관측 옵�
 `run/r25_regression_20261107/REPORT.md`, `comparison.json` 및 각 실행 폴더에 보존했다.
 후속 과제는 정체 후 미관측 면 재접근과 먼 미관측 구역까지의 시간 배분이다.
 
-## Git 관리
-
-저장소: https://github.com/yeonslay/turtlebot4-marker-slam (비공개)
-
-```bash
-git clone https://github.com/yeonslay/turtlebot4-marker-slam.git
-cd turtlebot4-marker-slam
-git switch -c improve-marker-search
-# 수정·검증 후 실제 변경 파일을 지정합니다.
-git diff
-git add src/mission.py resources/mission_r14_candidate.yaml
-git diff --cached
-git commit -m "Improve marker search"
-git push -u origin improve-marker-search
-```
-
-기본 브랜치는 `main`입니다. Linux 호환성을 위해 LF 줄바꿈과 셸 실행 권한을 관리합니다.
-영상·로그·ZIP은 커밋에 포함하지 않습니다. 비공개 저장소를 복제하려면 GitHub 인증이 필요합니다.
-
-
 ## r29 단순 탐색 비교 (2026-11-08)
 
 탐색 목표를 전역 단일 점수로 고르는 r29를 구현하고 A6000 GPU0에서 B·C·D를 완료했다.
@@ -502,5 +635,6 @@ D는43.7초 빨라졌고 최대 오차가32.90→18.98cm로 감소했다. 이번
 로컬162개/Jazzy169개 테스트 통과. 최종 라벨은 `bw_r32_b_wall_utility`, `bw_r32_c_wall_utility`, `bw_r32_d_wall_utility`이다.
 공용 하드웨어 기본 YAML은 그대로이며 각 실험은 `simple_exploration: true`를 사용한다. 옛 r30은 `4cd2761`, r31은 파일럿 소스 스냅샷으로 재현한다.
 자세한 검증은 로컬 `docs/LATEST_RESULTS.md` 및 `run/r32_wall_utility_20261108/REPORT.md`에 기록했다.
+
 
 </details>
