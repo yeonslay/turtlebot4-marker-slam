@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>TurtleBot4 주행 보드</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="heading"><span class="mark">TB4</span><div><h1 id="board-title">주행 보드</h1><p id="board-subtitle">ROS 연결 확인 중</p></div></div>
+    <div id="connection" class="connection offline">ROS 연결 대기</div>
+  </header>
+  <main>
+    <section id="robot-controls" class="card robot-controls" aria-label="미션 시작·정지" hidden>
+      <div class="control-copy"><span class="label">미션 제어</span><h2 id="control-state">대기</h2><p id="control-detail" role="status" aria-live="polite">시작을 누르면 미션이 센서·출발 위치를 확인한 뒤 출발합니다.</p></div>
+      <div class="control-buttons"><button id="robot-start" class="start-button" type="button" disabled>시작</button><button id="robot-stop" class="stop-button" type="button">정지</button></div>
+    </section>
+    <section class="summary" aria-label="핵심 상태">
+      <article class="card hero"><span class="label">미션</span><strong id="mission-state">대기</strong><small id="mission-detail">상태 수신 전</small></article>
+      <article class="card"><span class="label">현재 목표</span><strong id="goal">—</strong><small id="goal-detail">목표 없음</small></article>
+      <article class="card"><span class="label">경과 / 남은 시간</span><strong id="clock">—</strong><small id="clock-detail">미션 시작 전</small></article>
+      <article class="card"><span class="label">마커 확정</span><strong id="confirmed">—</strong><small id="confirmed-detail">상태 수신 전</small></article>
+      <article class="card"><span class="label">접근 완료</span><strong id="approached">—</strong><small id="approached-detail">상태 수신 전</small></article>
+    </section>
+    <div id="marker-alert" class="marker-alert" role="status" aria-live="polite" hidden></div>
+    <section class="visuals">
+      <article class="card visual"><div class="section-heading"><div><span class="label">SLAM + NAV2</span><h2>지도와 계획 경로</h2></div><div class="map-tools"><button id="map-fullscreen" type="button">전체 화면</button><span id="map-age" class="age">대기</span></div></div><div id="map-frame" class="frame"><img id="map-image" alt="로봇 위치, 목표, Nav2 경로와 마커가 표시된 실시간 지도"><span id="map-empty" class="placeholder">/map 및 map→base_link TF 대기 중</span></div><div class="legend"><span><i class="robot"></i>로봇</span><span><i class="plan"></i>Nav2 경로</span><span><i class="goal"></i>현재 목표</span><span><i class="trail"></i>지나온 길</span><span><i class="marker"></i>마커(회색 발견 · 주황 확정 · 초록 접근)</span></div></article>
+      <article class="card visual"><div class="section-heading"><div><span class="label">OAK-D RGB</span><h2>로봇 시점</h2></div><span id="camera-age" class="age">대기</span></div><div class="frame camera"><img id="camera-image" alt="로봇 OAK-D 실시간 카메라"><span id="camera-empty" class="placeholder">RGB 프레임 대기 중</span></div><p class="note">화면이 멈추면 오른쪽 수신 시각이 오래된 값으로 바뀝니다.</p></article>
+    </section>
+    <section class="details">
+      <article class="card"><span class="label">근접 LiDAR</span><h2>몸체 주변 0.65 m</h2><div class="scan-frame"><img id="scan-image" alt="로봇 몸체 기준 근접 LiDAR 반사점"><span id="scan-empty">LiDAR / TF 대기 중</span></div><dl id="scan-details"></dl></article>
+      <article class="card"><span class="label">주행 상태</span><h2>미션 · Nav2</h2><dl id="nav-details"></dl></article>
+      <article class="card"><span class="label">데이터 신선도</span><h2>마지막 수신</h2><dl id="ages"></dl></article>
+    </section>
+    <div id="warning" class="warning" hidden></div>
+    <footer><span id="source">읽기 전용</span><span id="domain">DOMAIN —</span></footer>
+  </main>
+</body>
+</html>

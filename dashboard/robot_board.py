@@ -1,0 +1,359 @@
+"""Live web board for the marker mission: status, map with Nav2 plan, camera and LiDAR.
+
+Read-only by default. With --enable-control the page also gets start/stop buttons
+that call the mission's own /osp/start and /osp/stop services. Adapted from the
+robot board in github.com/peter010905/simul (dashboard/).
+"""
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+from pathlib import Path
+import secrets
+import signal
+import threading
+import time
+
+from board_core import (COLLISION_ACTIONS, goal_summary, map_cell, marker_summary, mission_display,
+                        scan_summary, status_digest, topic, valid_request)
+
+HERE = Path(__file__).resolve().parent
+STATIC = {'/': ('index.html', 'text/html; charset=utf-8'), '/index.html': ('index.html', 'text/html; charset=utf-8'),
+          '/app.js': ('app.js', 'text/javascript; charset=utf-8'), '/style.css': ('style.css', 'text/css; charset=utf-8')}
+IMAGES = {'/api/map.png': ('map_png', 'image/png'), '/api/camera.jpg': ('camera_jpeg', 'image/jpeg'),
+          '/api/scan.png': ('scan_png', 'image/png')}
+
+
+def yaw_of(q):
+    return math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
+
+
+def make_handler(monitor, control=None):
+    class Handler(BaseHTTPRequestHandler):
+        def send_bytes(self, status, content, mime):
+            self.send_response(status)
+            self.send_header('Content-Type', mime)
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+        def send_json(self, status, value):
+            self.send_bytes(status, json.dumps(value).encode(), 'application/json; charset=utf-8')
+
+        def do_POST(self):
+            if self.path not in ('/api/control/start', '/api/control/stop'):
+                self.send_json(404, {'error': 'Unknown control action'})
+                return
+            if control is None or not valid_request(self.headers, control.token):
+                self.send_json(403, {'error': 'Control is disabled or the request is not from this board'})
+                return
+            if self.headers.get('Content-Length', '0') != '2' or self.rfile.read(2) != b'{}':
+                self.send_json(400, {'error': 'Expected an empty JSON object'})
+                return
+            try:
+                self.send_json(202, control.request(self.path.rsplit('/', 1)[-1]))
+            except RuntimeError as exc:
+                self.send_json(409, {'error': str(exc)})
+
+        def do_GET(self):
+            path = self.path.split('?', 1)[0]
+            if path in STATIC:
+                name, mime = STATIC[path]
+                self.send_bytes(200, (HERE/'web'/name).read_bytes(), mime)
+            elif path == '/api/state':
+                self.send_json(200, monitor.snapshot())
+            elif path in IMAGES:
+                attribute, mime = IMAGES[path]
+                with monitor.lock:
+                    content = getattr(monitor, attribute)
+                if content is None:
+                    self.send_error(503, 'ROS frame unavailable')
+                else:
+                    self.send_bytes(200, content, mime)
+            else:
+                self.send_error(404)
+
+        def log_message(self, format, *values):
+            return
+
+    return Handler
+
+
+class BoardControl:
+    """Start/stop through the mission's Trigger services. The mission itself checks
+    sensors, start pose and stillness before it accepts a start."""
+
+    def __init__(self, node, namespace):
+        from std_srvs.srv import Trigger
+        self.Trigger = Trigger
+        self.names = {action: topic(namespace, 'osp/' + action) for action in ('start', 'stop')}
+        self.clients = {action: node.create_client(Trigger, name) for action, name in self.names.items()}
+        self.token = secrets.token_urlsafe(32)
+        self.lock = threading.Lock()
+        self.busy = None
+        self.last = None
+
+    def request(self, action):
+        if action not in self.clients:
+            raise RuntimeError('Unknown control action')
+        with self.lock:
+            if self.busy:
+                raise RuntimeError('이전 요청을 처리하는 중입니다.')
+            self.busy = action
+        try:
+            client = self.clients[action]
+            if not client.wait_for_service(timeout_sec=2.):
+                raise RuntimeError(f'{self.names[action]} 서비스가 없습니다. mission.launch.py가 실행 중인지 확인하세요.')
+            future = client.call_async(self.Trigger.Request())
+            deadline = time.monotonic()+5.
+            while not future.done() and time.monotonic() < deadline:
+                time.sleep(.02)
+            if not future.done():
+                raise RuntimeError(f'{self.names[action]} 응답이 5초 안에 오지 않았습니다.')
+            response = future.result()
+            self.last = {'action': action, 'success': bool(response.success), 'message': response.message,
+                         'time': time.time()}
+        finally:
+            with self.lock:
+                self.busy = None
+        return self.snapshot()
+
+    def snapshot(self):
+        return {'enabled': True, 'token': self.token, 'busy': self.busy, 'last': self.last}
+
+
+def run(args):
+    import cv2
+    import numpy as np
+    import rclpy
+    from cv_bridge import CvBridge
+    from nav2_msgs.msg import CollisionMonitorState
+    from nav_msgs.msg import OccupancyGrid, Path as NavPath
+    from rclpy.node import Node
+    from rclpy.parameter import Parameter
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+    from rclpy.signals import SignalHandlerOptions
+    from rclpy.time import Time
+    from sensor_msgs.msg import Image, LaserScan
+    from std_msgs.msg import String
+    from tf2_ros import Buffer, TransformListener
+    from board_render import render_map, render_scan
+
+    class Monitor(Node):
+        def __init__(self):
+            super().__init__('osp_robot_board', parameter_overrides=[Parameter('use_sim_time', value=args.sim)])
+            self.lock = threading.RLock()
+            self.bridge = CvBridge()
+            self.tf = Buffer(node=self)
+            self.listener = TransformListener(self.tf, self)
+            self.reset()
+            latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                                 durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            base = args.namespace
+            self.create_subscription(OccupancyGrid, topic(base, 'map'), self.on_map, latched)
+            self.create_subscription(LaserScan, topic(base, args.scan), self.on_scan, qos_profile_sensor_data)
+            self.create_subscription(String, topic(base, 'osp/status'), self.on_status, latched)
+            self.create_subscription(CollisionMonitorState, topic(base, 'collision_monitor_state'), self.on_collision, 10)
+            self.create_subscription(Image, topic(base, args.rgb), self.on_camera, qos_profile_sensor_data)
+            self.create_subscription(NavPath, topic(base, 'plan'), self.on_plan, 10)
+            self.create_timer(1.0, self.render)
+
+        def reset(self):
+            self.grid = self.scan = self.collision = None
+            self.status = {}
+            self.plan, self.plan_count = [], 0
+            self.trail = []
+            self.confirmed = set()
+            self.latest_confirmation = None
+            self.timestamps = {}
+            self.map_png = self.camera_jpeg = self.scan_png = None
+            self.robot_pose = self.pose_age_s = None
+            self.cell = {'reason': 'map_or_pose_unavailable'}
+            self.run_id = None
+
+        def mark(self, name):
+            self.timestamps[name] = time.time()
+
+        def on_map(self, message):
+            with self.lock:
+                source = message.header.stamp.sec + message.header.stamp.nanosec/1e9
+                previous = getattr(self, 'last_map_source_s', None)
+                if args.sim and previous is not None and source < previous-1:
+                    # A new Gazebo run rewound /clock: drop the previous run.
+                    self.reset()
+                self.last_map_source_s = source
+                self.grid = message
+                self.mark('map')
+
+        def on_scan(self, message):
+            with self.lock:
+                self.scan = message
+                self.mark('scan')
+
+        def on_status(self, message):
+            try:
+                parsed = json.loads(message.data)
+            except ValueError:
+                return
+            if not isinstance(parsed, dict):
+                return
+            with self.lock:
+                if parsed.get('run_id') != self.run_id:
+                    # A new mission run: forget the previous trail and confirmations.
+                    self.run_id = parsed.get('run_id')
+                    self.trail, self.confirmed, self.latest_confirmation = [], set(), None
+                self.status = parsed
+                new = set(marker_summary(parsed)['confirmed']) - self.confirmed
+                if new:
+                    self.confirmed |= new
+                    self.latest_confirmation = {'ids': sorted(new), 'time': time.time()}
+                self.mark('mission_status')
+
+        def on_collision(self, message):
+            with self.lock:
+                self.collision = {'action_type': int(message.action_type),
+                                  'action': COLLISION_ACTIONS.get(message.action_type, 'unknown'),
+                                  'polygon': message.polygon_name}
+                self.mark('collision_monitor')
+
+        def on_plan(self, message):
+            if message.header.frame_id != args.map_frame:
+                return
+            with self.lock:
+                self.plan = [(p.pose.position.x, p.pose.position.y) for p in message.poses]
+                self.plan_count += 1
+                self.mark('plan')
+
+        def on_camera(self, message):
+            if time.time() - self.timestamps.get('camera', 0) < .25:
+                return
+            try:
+                frame = self.bridge.imgmsg_to_cv2(message, 'bgr8')
+                if frame.shape[1] > 960:
+                    frame = cv2.resize(frame, (960, round(frame.shape[0]*960/frame.shape[1])))
+                ok, jpg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 78])
+                if ok:
+                    with self.lock:
+                        self.camera_jpeg = jpg.tobytes()
+                        self.mark('camera')
+            except Exception as exc:
+                self.get_logger().warning(f'Board camera unavailable: {exc}', throttle_duration_sec=10.)
+
+        def lookup(self, target, source):
+            stamped = self.tf.lookup_transform(target, source, Time())
+            tr = stamped.transform
+            stamp = stamped.header.stamp.sec + stamped.header.stamp.nanosec/1e9
+            return (tr.translation.x, tr.translation.y, yaw_of(tr.rotation)), self.get_clock().now().nanoseconds/1e9 - stamp
+
+        def render(self):
+            with self.lock:
+                grid, scan, plan, status = self.grid, self.scan, list(self.plan), self.status
+            if scan is not None:
+                try:
+                    laser, _ = self.lookup(args.base_frame, scan.header.frame_id)
+                    image = render_scan(scan.ranges, scan.angle_min, scan.angle_increment, scan.range_min,
+                                        scan.range_max, laser)
+                    ok, png = cv2.imencode('.png', image)
+                    if ok:
+                        with self.lock:
+                            self.scan_png = png.tobytes()
+                            self.mark('scan_image')
+                except Exception as exc:
+                    self.get_logger().warning(f'Board LiDAR view unavailable: {exc}', throttle_duration_sec=10.)
+            pose, age = None, None
+            try:
+                pose, age = self.lookup(args.map_frame, args.base_frame)
+                if age > 3 or age < -.5:
+                    pose = None
+            except Exception:
+                pass
+            with self.lock:
+                self.pose_age_s, self.robot_pose = age, pose
+                if pose is not None and (not self.trail or math.dist(self.trail[-1], pose[:2]) > .05):
+                    self.trail.append(pose[:2])
+                    self.trail = self.trail[-5000:]
+                trail = list(self.trail)
+            if grid is None:
+                return
+            info = grid.info
+            origin = (info.origin.position.x, info.origin.position.y, yaw_of(info.origin.orientation))
+            cells = np.asarray(grid.data, dtype=np.int16).reshape(info.height, info.width)
+            markers = marker_summary(status)
+            goal = goal_summary(status, pose)
+            title = f'PLAN #{self.plan_count}' + (f'   GOAL {goal["kind"]}' if goal else '')
+            frame = render_map(cells, info.resolution, origin, plan, pose, trail, markers['points'], goal, title)
+            ok, png = cv2.imencode('.png', frame)
+            with self.lock:
+                self.cell = map_cell(cells, info.resolution, origin, pose)
+                if ok:
+                    self.map_png = png.tobytes()
+                    self.mark('map_image')
+
+        def snapshot(self):
+            with self.lock:
+                status, ages = dict(self.status), dict(self.timestamps)
+                pose, scan = self.robot_pose, scan_summary(self.scan)
+                snapshot = {
+                    'collision_monitor': self.collision, 'robot_cell': self.cell, 'robot_pose': pose,
+                    'pose_age_s': self.pose_age_s, 'plan_count': self.plan_count,
+                    'latest_confirmation': self.latest_confirmation,
+                    'camera_ready': self.camera_jpeg is not None, 'map_ready': self.map_png is not None,
+                    'scan_ready': self.scan_png is not None}
+            now = time.time()
+            snapshot.update({
+                'server_time': now, 'mode': 'simulation' if args.sim else 'hardware',
+                'namespace': args.namespace, 'ros_domain_id': os.environ.get('ROS_DOMAIN_ID', '0'),
+                'status': status_digest(status), 'mission_display': mission_display(status),
+                'markers': {k: v for k, v in marker_summary(status).items() if k != 'points'},
+                'goal': goal_summary(status, pose), 'scan': scan,
+                'ages_s': {name: round(now-stamp, 1) for name, stamp in ages.items()},
+                'control': control.snapshot() if control else {'enabled': False}})
+            return snapshot
+
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    monitor = Monitor()
+    control = BoardControl(monitor, args.namespace) if args.enable_control else None
+    worker = threading.Thread(target=rclpy.spin, args=(monitor,), daemon=True)
+    worker.start()
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(monitor, control))
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
+    print(f'{"Simulation" if args.sim else "Robot"} board: http://{args.host}:{args.port}  '
+          f'ROS_DOMAIN_ID={os.environ.get("ROS_DOMAIN_ID", "0")}  control={"on" if control else "off"}', flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        rclpy.try_shutdown()
+        worker.join(timeout=2)
+        monitor.destroy_node()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--host', default='127.0.0.1', help='0.0.0.0 only on a trusted LAN')
+    parser.add_argument('--port', type=int, default=8766)
+    parser.add_argument('--domain', type=int, help='ROS_DOMAIN_ID (default: the current environment)')
+    parser.add_argument('--namespace', default='')
+    parser.add_argument('--scan', default='scan')
+    parser.add_argument('--rgb', default='oakd/rgb/preview/image_raw')
+    parser.add_argument('--map-frame', default='map')
+    parser.add_argument('--base-frame', default='base_link')
+    parser.add_argument('--sim', action='store_true', help='Use the simulator /clock for TF freshness')
+    parser.add_argument('--enable-control', action='store_true',
+                        help='Show start/stop buttons that call /osp/start and /osp/stop')
+    args = parser.parse_args()
+    if args.domain is not None:
+        if not 0 <= args.domain <= 232:
+            parser.error('Domain must be 0..232')
+        os.environ['ROS_DOMAIN_ID'] = str(args.domain)
+    if not 1024 <= args.port <= 65535:
+        parser.error('Port must be 1024..65535')
+    run(args)
+
+
+if __name__ == '__main__':
+    main()
