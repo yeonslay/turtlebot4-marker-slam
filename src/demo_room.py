@@ -10,7 +10,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from osp_project.sim_world import box
+from osp_project.sim_world import box, room_wall_segments, scene_bounds
 
 
 def table_layout(scene):
@@ -88,9 +88,9 @@ def track_centerline():
 
 
 def floor_texture(scene,path):
-    width,length = scene['room_size']
+    xmin,xmax,ymin,ymax = scene_bounds(scene)
     scale = 140
-    rows,cols = round(length*scale),round(width*scale)
+    rows,cols = round((ymax-ymin)*scale),round((xmax-xmin)*scale)
     rng = np.random.default_rng(214)
     # Warm, lightly mottled concrete. Deterministic texture, independent of trial seed.
     small = rng.normal(0,1,(40,70)).astype(np.float32)
@@ -98,7 +98,7 @@ def floor_texture(scene,path):
     grain = rng.normal(0,1.4,(rows,cols))
     image = np.clip(np.array([157,161,163])+mottling[:,:,None]+grain[:,:,None],0,255).astype(np.uint8)
     yy,xx = np.indices((rows,cols),dtype=np.float32)
-    x,y = xx/scale-width/2,length/2-yy/scale
+    x,y = xx/scale+xmin,ymax-yy/scale
     wood = (x>=-7.52)&(x<=5.61)&(y>=-4.24)&(y<=3.44)
     # Alternating diagonal strips approximate the warm herringbone floor in the photos.
     band = np.floor((y+4.24)/.62).astype(int)
@@ -110,8 +110,8 @@ def floor_texture(scene,path):
     seams = wood & (((diagonal/.18)%1<.025)|(((y+4.24)/.62)%1<.015))
     image[seams] = (75,108,137)
     world = track_centerline()
-    pixels = np.rint(np.column_stack(((world[:,0]+width/2)*scale,
-                                     (length/2-world[:,1])*scale))).astype(np.int32)
+    pixels = np.rint(np.column_stack(((world[:,0]-xmin)*scale,
+                                     (ymax-world[:,1])*scale))).astype(np.int32)
     cv2.polylines(image,[pixels],True,(236,237,234),round((.845+.03)*scale),cv2.LINE_AA)
     cv2.polylines(image,[pixels],True,(83,86,87),round(.845*scale),cv2.LINE_AA)
     distance = np.r_[0.,np.cumsum(np.linalg.norm(np.diff(world,axis=0),axis=1))]
@@ -121,8 +121,8 @@ def floor_texture(scene,path):
     # Small checkered start stripe across the northern straight.
     for i in range(3):
         for j in range(8):
-            px = round((5.25+i*.10+width/2)*scale)
-            py = round((length/2-(4.28+.4225-j*.1056))*scale)
+            px = round((5.25+i*.10-xmin)*scale)
+            py = round((ymax-(4.28+.4225-j*.1056))*scale)
             color = (230,232,230) if (i+j)%2 else (92,94,93)
             cv2.rectangle(image,(px,py),(px+round(.10*scale),py+round(.1056*scale)),color,-1)
     cv2.imwrite(str(path),image)
@@ -130,6 +130,7 @@ def floor_texture(scene,path):
 
 def demo_visuals(scene,output):
     width,length = scene['room_size']
+    _,_,ymin,ymax = scene_bounds(scene)
     texture = Path(output)/'demo_floor.png'
     floor_texture(scene,texture)
     if scene.get('furniture'):
@@ -138,16 +139,23 @@ def demo_visuals(scene,output):
             short_end_chairs=False,dimensions='metres',assumptions=scene['reconstruction_notes']),indent=2))
     # Texture UVs of a plane cover the full footprint. Collision is the existing flat floor.
     content = [f'''<model name="demo_floor_finish"><static>true</static><link name="link">
-      <visual name="paint"><pose>0 0 .002 0 0 0</pose>
-      <geometry><plane><normal>0 0 1</normal><size>{width} {length}</size></plane></geometry>
+      <visual name="paint"><pose>0 {(ymin+ymax)/2} .002 0 0 0</pose>
+      <geometry><plane><normal>0 0 1</normal><size>{width} {ymax-ymin}</size></plane></geometry>
       <material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse>
       <pbr><metal><albedo_map>{texture.resolve().as_uri()}</albedo_map>
       <metalness>0</metalness><roughness>1</roughness></metal></pbr></material>
       </visual></link></model>''']
-    for sign in (-1,1):
-        y = sign*(length/2-.057)
-        content.append(box(f'wood_skirt_{sign}',f'0 {y} .21 0 0 0',f'{width-.1} .012 .42','.40 .30 .19 1',False))
+    for name,(ax,ay),(bx,by) in room_wall_segments(scene):
+        if ay != by:
+            continue
+        sign = -1 if ax < bx else 1
+        left,right = sorted((ax,bx))
+        y = ay-sign*.057
+        content.append(box(f'wood_skirt_{name}',f'{(left+right)/2} {y} .21 0 0 0',
+                           f'{right-left-.1} .012 .42','.40 .30 .19 1',False))
         for i,x in enumerate((-8.0,-5.8,-3.6,.1,2.3,4.5,7.8)):
+            if not left+.96 <= x <= right-.96:
+                continue
             content.append(box(f'window_{sign}_{i}',f'{x} {y-sign*.01} 1.88 0 0 0',
                                '1.85 .012 1.65','.61 .69 .70 1',False))
             for edge in (-1,0,1):

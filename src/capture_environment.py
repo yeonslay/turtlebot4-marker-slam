@@ -13,6 +13,8 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 
+from osp_project.sim_world import scene_bounds
+
 
 class Capture(Node):
     def __init__(self,output,names=('overview','top')):
@@ -36,13 +38,14 @@ def main(marker_views=False):
     output = Path('run/marker_visibility' if marker_views else 'run/captures').resolve()
     output.mkdir(parents=True,exist_ok=True)
     scene = json.loads(Path('run/simulation/scene.json').read_text())
-    width,length = scene['room_size']
+    xmin,xmax,ymin,ymax = scene_bounds(scene)
+    width,length = xmax-xmin,ymax-ymin
     px,py,pz = -.9*width,-.75*length,1.15*max(width,length)
     pitch,yaw = math.atan2(pz,math.hypot(px,py)),math.atan2(-py,-px)
     top_width,top_height = (1200,1600) if length > width else (1600,1200)
-    altitude = 1.15*max(width,length*top_width/top_height)/(2*math.tan(.9/2))
+    altitude = scene.get('wall_height',1.2)+1.10*max(width,length*top_width/top_height)/(2*math.tan(.9/2))
     cameras = [('overview',f'{px} {py} {pz} 0 {pitch} {yaw}',1.0,1600,1200),
-               ('top',f'0 0 {altitude} 0 {math.pi/2} {math.pi/2}',.9,top_width,top_height)]
+               ('top',f'0 {(ymin+ymax)/2} {altitude} 0 {math.pi/2} {math.pi/2}',.9,top_width,top_height)]
     if scene.get('appearance')=='demo_room':
         cameras.append(('interior','-8.6 -4.7 1.45 0 .07 .40',1.2,1600,900))
     if marker_views:

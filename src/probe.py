@@ -64,7 +64,10 @@ class Probe(Node):
         cv2.imwrite(str(self.output/'camera.png'),pixels)
 
     def info(self,msg):
-        self.data['camera_info'] = dict(frame=msg.header.frame_id,width=msg.width,height=msg.height)
+        fx,cx = msg.k[0],msg.k[2]
+        fov = math.degrees(math.atan2(cx,fx)+math.atan2(msg.width-cx,fx)) if fx>0 else None
+        self.data['camera_info'] = dict(frame=msg.header.frame_id,width=msg.width,height=msg.height,
+                                        fx=fx,cx=cx,horizontal_fov_deg=fov)
 
     def scan(self,msg):
         finite = np.array(msg.ranges)

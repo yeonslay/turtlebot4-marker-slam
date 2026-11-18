@@ -5,6 +5,7 @@ scenes:
   demo_mixed:
     description: Photo/plan-inspired demo room, painted track and protruding perimeter columns
     room_size: [20.15, 11.35]
+    south_recess: {x_min: -1.65, x_max: 5.75, depth: 0.60}  # Wall centerlines traced from the plan.
     appearance: demo_room
     wall_height: 3.2  # Estimated from photos; no vertical dimension supplied.
     wall_color: '.90 .89 .86 1'
@@ -18,7 +19,7 @@ scenes:
       - Middle row has two touching 3+5-seat-length pairs, separated by a central aisle.
       - Seat pitch 0.60, table width 0.70 and tabletop height 0.75 are estimated.
       - Seat counts define table dimensions only; no chairs are present.
-      - Southern column projections are outside the main wall line, as drawn.
+      - The wall and floor extend 0.60 m south between the middle and right columns.
       - Glass appearance is visual only; windows retain solid wall collision and LiDAR returns.
       - Three provisional markers are mounted on a small box, south wall and table leg.
     randomization: {enabled: false}
@@ -44,5 +45,5 @@ scenes:
     # These are provisional test placements, not known real-world target positions.
     targets:
       - {id: 7, x: -0.230, y: 0.80, z: 0.30, yaw: 0.0, size: 0.20, attached_to: small_box}
-      - {id: 15, x: 2.0, y: -5.620, z: 0.35, yaw: -1.5707963267948966, size: 0.30, attached_to: south}
+      - {id: 15, x: 2.0, y: -6.200, z: 0.35, yaw: -1.5707963267948966, size: 0.30, attached_to: wall_south_recess}
       - {id: 32, x: -6.07, y: 1.397, z: 0.32, yaw: 1.5707963267948966, size: 0.20, attached_to: table_north_1_leg_0_0}

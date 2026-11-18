@@ -14,7 +14,7 @@ from core import (Grid, TargetRegistry, choose_goal, inspection_candidates, visi
                   detour_waypoint)
 from storage import save_snapshot
 from experiments import fixed_frame_evaluation, target_face_exposure, saved_result_evaluation
-from sim_world import load_scene, scene_grid, randomize_scene, target_hidden, evaluate_map
+from sim_world import load_scene, scene_bounds, scene_grid, randomize_scene, target_hidden, evaluate_map
 
 
 def test_transform_round_trip():
@@ -655,7 +655,8 @@ def test_demo_columns_are_occupied_but_painted_track_is_drivable():
     from demo_room import track_centerline
     scene = load_scene(config_path='resources/demo_simulation.yaml')
     assert scene['room_size']==[20.15,11.35]
-    grid = Grid(scene_grid(scene),.05,(-10.075,-5.675,0.))
+    xmin,_,ymin,_ = scene_bounds(scene)
+    grid = Grid(scene_grid(scene),.05,(xmin,ymin,0.))
     for body in scene['partitions']:
         r,c = grid.index(body['x'],body['y'])
         if grid.inside(r,c):
@@ -664,6 +665,16 @@ def test_demo_columns_are_occupied_but_painted_track_is_drivable():
     assert np.allclose(path[0],path[-1])
     assert all(grid.cells[grid.index(*point)]==0 for point in path)
     # Neither painted road nor a tabletop is a solid wall at the robot's height.
+
+
+@pytest.mark.parametrize('config', ['demo_simulation', 'demo_mixed_simulation', 'demo_boxes_walls'])
+def test_demo_south_recess_is_open_and_included_in_map_truth(config):
+    scene = load_scene(config_path=f'resources/{config}.yaml')
+    xmin,_,ymin,_ = scene_bounds(scene)
+    grid = Grid(scene_grid(scene),.05,(xmin,ymin,0.))
+    assert grid.line_clear((2.,-5.4),(2.,-6.1))
+    assert grid.cells[grid.index(7.,-5.9)]==100
+    assert grid.cells[grid.index(2.,-6.25)]==100
 
 
 def test_demo_table_capacity_spacing_and_parts_stay_inside_wood_floor():
@@ -687,7 +698,8 @@ def test_demo_table_capacity_spacing_and_parts_stay_inside_wood_floor():
         hx,hy = (c*part['sx']+s*part['sy'])/2,(s*part['sx']+c*part['sy'])/2
         assert xmin<=part['x']-hx and part['x']+hx<=xmax
         assert ymin<=part['y']-hy and part['y']+hy<=ymax
-    grid = Grid(scene_grid(scene),.05,(-10.075,-5.675,0.))
+    xmin,_,ymin,_ = scene_bounds(scene)
+    grid = Grid(scene_grid(scene),.05,(xmin,ymin,0.))
     assert all(grid.cells[grid.index(t['x'],t['y'])]==0 for t in tables)
 
 
@@ -784,8 +796,8 @@ def test_demo_wall_targets_are_outside_trim_and_visible_from_reachable_view():
     for seed,walls in [(4101,1),(4102,2),(4103,0),(5113,2)]:
         scene['randomization']['wall_marker_count']=walls
         sampled=randomize_scene(scene,seed)
-        width,length=sampled['room_size']
-        grid=Grid(scene_grid(sampled),.05,(-width/2,-length/2,0.))
+        xmin,xmax,ymin,ymax=scene_bounds(sampled)
+        grid=Grid(scene_grid(sampled),.05,(xmin,ymin,0.))
         for target in sampled['targets']:
             assert 'leg' not in target['attached_to']
             normal=np.array([math.cos(target['yaw']),math.sin(target['yaw'])])
@@ -795,7 +807,8 @@ def test_demo_wall_targets_are_outside_trim_and_visible_from_reachable_view():
                 tangent=np.array([-normal[1],normal[0]])
                 assert all(grid.line_clear(face-normal,face-normal*.04+tangent*offset)
                            for offset in (-target['size']*.65,0.,target['size']*.65))
-                assert abs(target['x'])<=width/2-.074 and abs(target['y'])<=length/2-.074
+                assert xmin+.074<=target['x']<=xmax-.074
+                assert ymin+.074<=target['y']<=ymax-.074
 
 
 def test_observed_surface_endpoint_tolerance_stays_on_visible_side():
@@ -1394,11 +1407,11 @@ def test_layout_randomization_is_opt_in_reproducible_and_keeps_boxes_clear():
     centres = np.array([[o['x'],o['y']] for o in a['obstacles']])
     gaps = np.linalg.norm(centres[:,None]-centres[None],axis=2)+np.eye(len(centres))*9
     assert gaps.min() >= 1.6
-    width,length = a['room_size']
+    xmin,_,ymin,_ = scene_bounds(a)
     static = scene_grid(dict(a,obstacles=[],targets=[]))
     clearance = ndimage.distance_transform_edt(np.pad(static == 0,1))[1:-1,1:-1]*.05
     for body in a['obstacles']:
-        row,col = int((body['y']+length/2)/.05),int((body['x']+width/2)/.05)
+        row,col = int((body['y']-ymin)/.05),int((body['x']-xmin)/.05)
         assert clearance[row,col] >= math.hypot(body['sx'],body['sy'])/2+.75-.05
     assert all(t['attached_to'].startswith('wall_') or t['attached_to'] in {o['name'] for o in a['obstacles']}
                for t in a['targets'])

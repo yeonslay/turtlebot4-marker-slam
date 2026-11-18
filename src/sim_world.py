@@ -18,12 +18,41 @@ def load_scene(name=None,config_path='resources/simulation.yaml'):
     return dict(name=name,**config['scenes'][name])
 
 
+def scene_bounds(scene):
+    width,length = scene['room_size']
+    depth = scene.get('south_recess',{}).get('depth',0.)
+    return -width/2,width/2,-length/2-depth,length/2
+
+
+def room_wall_segments(scene):
+    """Wall centerlines, ordered counterclockwise from the southwest corner."""
+    width,length = scene['room_size']
+    west,east,south,north = -width/2,width/2,-length/2,length/2
+    if 'south_recess' in scene:
+        recess = scene['south_recess']
+        left,right,back = recess['x_min'],recess['x_max'],south-recess['depth']
+        segments = [('south_west',(west,south),(left,south)),
+                    ('south_recess_west',(left,south),(left,back)),
+                    ('south_recess',(left,back),(right,back)),
+                    ('south_recess_east',(right,back),(right,south)),
+                    ('south_east',(right,south),(east,south))]
+    else:
+        segments = [('south',(west,south),(east,south))]
+    return segments + [('east',(east,south),(east,north)),('north',(east,north),(west,north)),
+                       ('west',(west,north),(west,south))]
+
+
 def scene_grid(scene,resolution=.05):
     """Collision footprint for offline reachability/occlusion checks, not robot input."""
-    width,length = scene['room_size']
-    x,y = np.meshgrid(np.arange(-width/2+resolution/2,width/2,resolution),
-                      np.arange(-length/2+resolution/2,length/2,resolution))
-    occupied = (np.abs(x) >= width/2-.05) | (np.abs(y) >= length/2-.05)
+    xmin,xmax,ymin,ymax = scene_bounds(scene)
+    x,y = np.meshgrid(np.arange(xmin+resolution/2,xmax,resolution),
+                      np.arange(ymin+resolution/2,ymax,resolution))
+    south_face = -ymax+.05
+    if 'south_recess' in scene:
+        recess = scene['south_recess']
+        between_returns = (x > recess['x_min']+.05) & (x < recess['x_max']-.05)
+        south_face = np.where(between_returns,ymin+.05,south_face)
+    occupied = (np.abs(x) >= xmax-.05) | (y >= ymax-.05) | (y <= south_face)
     bodies = list(scene['partitions'])+list(scene['obstacles'])
     if scene.get('furniture'):
         from osp_project.demo_room import furniture_parts
@@ -49,9 +78,9 @@ def target_hidden(scene,pose,target,grid=None):
     face = np.array([target['x'],target['y']])
     if not target['attached_to'].startswith('wall_'):
         return bool(np.dot(position-face,normal) >= scene['randomization']['hidden_margin'])
-    width,length = scene['room_size']
     if grid is None:
-        grid = Grid(scene_grid(scene),.05,(-width/2,-length/2,0.))
+        xmin,_,ymin,_ = scene_bounds(scene)
+        grid = Grid(scene_grid(scene),.05,(xmin,ymin,0.))
     tangent = np.array([-normal[1],normal[0]])
     return all(not grid.line_clear(position,face-normal*.02+tangent*offset)
                for offset in (-target['size']*.65,0.,target['size']*.65))
@@ -73,7 +102,7 @@ def randomize_layout(scene,rng):
     yaw_jitter = cfg.get('obstacle_yaw_jitter',0.)
     if not (relocate or extra or yaw_jitter):
         return
-    width,length = scene['room_size']
+    xmin,_,ymin,_ = scene_bounds(scene)
     resolution = .05
     static = scene_grid(dict(scene,obstacles=[],targets=[]),resolution)
     clearance = ndimage.distance_transform_edt(np.pad(static == 0,1))[1:-1,1:-1]*resolution
@@ -89,7 +118,7 @@ def randomize_layout(scene,rng):
         options = np.argwhere(clearance >= math.hypot(body['sx'],body['sy'])/2+.75)
         for _ in range(500):
             row,col = options[rng.integers(len(options))]
-            point = np.array([-width/2+(col+.5)*resolution,-length/2+(row+.5)*resolution])
+            point = np.array([xmin+(col+.5)*resolution,ymin+(row+.5)*resolution])
             if all(np.linalg.norm(point-other) >= 1.6 for other in placed):
                 break
         else:
@@ -110,9 +139,10 @@ def randomize_scene(template,seed):
     if not 0 <= wall_count < len(scene['targets']):
         raise ValueError('wall_marker_count must retain at least one box target')
     width,length = scene['room_size']
+    xmin,_,ymin,_ = scene_bounds(scene)
     resolution = .05
     cells = scene_grid(scene,resolution)
-    visibility_grid = Grid(cells,resolution,(-width/2,-length/2,0.))
+    visibility_grid = Grid(cells,resolution,(xmin,ymin,0.))
     clearance = ndimage.distance_transform_edt(np.pad(cells == 0,1))[1:-1,1:-1]*resolution
     labels,_ = ndimage.label(clearance >= .30)
     positions = np.argwhere(clearance >= cfg['spawn_clearance'])
@@ -120,7 +150,7 @@ def randomize_scene(template,seed):
         raise ValueError('No collision-free spawn positions for the configured clearance')
     for _ in range(500):
         row,col = positions[rng.integers(len(positions))]
-        spawn = np.array([-width/2+(col+.5)*resolution,-length/2+(row+.5)*resolution])
+        spawn = visibility_grid.world(row,col)
         angle = float(rng.uniform(-math.pi,math.pi))
         # The stock Undock action reverses ~0.35m then turns by pi.
         start = spawn-.35*np.array([math.cos(angle),math.sin(angle)])
@@ -144,8 +174,8 @@ def randomize_scene(template,seed):
                 if min(np.dot(spawn-face,inward),np.dot(start-face,inward)) < cfg['hidden_margin']:
                     continue
                 view = face-inward
-                vr,vc = math.floor((view[1]+length/2)/resolution),math.floor((view[0]+width/2)/resolution)
-                if not (0 <= vr < cells.shape[0] and 0 <= vc < cells.shape[1]):
+                vr,vc = visibility_grid.index(*view)
+                if not visibility_grid.inside(vr,vc):
                     continue
                 if labels[vr,vc] != labels[row,col]:
                     continue
@@ -167,6 +197,13 @@ def randomize_scene(template,seed):
                     ('south',-math.pi/2,[0.,-length/2+.05],[1.,0.],width)]:
                 for slide in rng.uniform(-span/2+.6,span/2-.6,40):
                     face = np.asarray(center)+np.asarray(tangent)*slide
+                    if name == 'south' and 'south_recess' in scene:
+                        recess = scene['south_recess']
+                        margin = target['size']*.65+.05
+                        if min(abs(slide-recess['x_min']),abs(slide-recess['x_max'])) <= margin:
+                            continue
+                        if recess['x_min'] < slide < recess['x_max']:
+                            face[1] -= recess['depth']
                     # Demo room has a 13 mm visual skirt in front of the wall.
                     # Mount the paper outside that trim, not inside it.
                     if scene.get('appearance') == 'demo_room':
@@ -175,8 +212,8 @@ def randomize_scene(template,seed):
                     if any(np.linalg.norm(face-[t['x'],t['y']])<.75 for t in targets):
                         continue
                     view = face-np.array([math.cos(yaw),math.sin(yaw)])
-                    vr,vc = math.floor((view[1]+length/2)/resolution),math.floor((view[0]+width/2)/resolution)
-                    if (labels[vr,vc] == labels[row,col]
+                    vr,vc = visibility_grid.index(*view)
+                    if (visibility_grid.inside(vr,vc) and labels[vr,vc] == labels[row,col]
                             and all(visibility_grid.line_clear(view,
                                 face-np.array([math.cos(yaw),math.sin(yaw)])*.04+np.asarray(tangent)*offset)
                                 for offset in (-target['size']*.65,0.,target['size']*.65))
@@ -201,10 +238,9 @@ def evaluate_map(grid,scene,matrix,translation,start):
     """
     truth = scene_grid(scene)
     resolution = .05
-    width,length = scene['room_size']
+    xmin,_,ymin,_ = scene_bounds(scene)
     rows,cols = np.indices(truth.shape)
-    world = np.column_stack((-width/2+(cols.ravel()+.5)*resolution,
-                             -length/2+(rows.ravel()+.5)*resolution))
+    world = np.column_stack((xmin+(cols.ravel()+.5)*resolution,ymin+(rows.ravel()+.5)*resolution))
     mapped = world @ np.asarray(matrix).T+translation
     ox,oy,angle = grid.origin
     delta = mapped-[ox,oy]
@@ -217,7 +253,7 @@ def evaluate_map(grid,scene,matrix,translation,start):
     estimated = estimated.reshape(truth.shape)
     distance = ndimage.distance_transform_edt(np.pad(truth==0,1))[1:-1,1:-1]*resolution
     labels,_ = ndimage.label(distance >= .23)
-    sr,sc = int((start[1]+length/2)/resolution),int((start[0]+width/2)/resolution)
+    sr,sc = int((start[1]-ymin)/resolution),int((start[0]-xmin)/resolution)
     reachable = (labels == labels[sr,sc]) & (labels > 0)
     boundary = (truth>=65)&ndimage.binary_dilation(truth==0)
     mapped_occupied = grid.cells>=65
@@ -264,7 +300,7 @@ def main():
     if scene.get('randomization',{}).get('enabled',False):
         seed = scene['randomization']['seed']
         scene = randomize_scene(scene,secrets.randbits(32) if seed is None else seed)
-    width,length = scene['room_size']
+    xmin,xmax,ymin,ymax = scene_bounds(scene)
     content = ['''<?xml version="1.0"?><sdf version="1.9"><world name="warehouse">
     <physics name="physics" type="ignored"><max_step_size>0.001</max_step_size><real_time_factor>1</real_time_factor></physics>
     <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
@@ -274,11 +310,11 @@ def main():
     <light type="directional" name="sun"><pose>0 0 10 0 0 0</pose><diffuse>0.8 0.8 0.8 1</diffuse><direction>-0.3 0.2 -1</direction><cast_shadows>false</cast_shadows></light>
     ''']
     height = scene.get('wall_height',1.2)
-    content.append(box('floor','0 0 -0.05 0 0 0',f'{width+2} {length+2} .1',scene.get('floor_color','.7 .7 .7 1')))
-    for name,pose,size in [('east',f'{width/2} 0 {height/2} 0 0 0',f'.1 {length} {height}'),
-                            ('west',f'{-width/2} 0 {height/2} 0 0 0',f'.1 {length} {height}'),
-                            ('north',f'0 {length/2} {height/2} 0 0 0',f'{width} .1 {height}'),
-                            ('south',f'0 {-length/2} {height/2} 0 0 0',f'{width} .1 {height}')]:
+    content.append(box('floor',f'0 {(ymin+ymax)/2} -.05 0 0 0',f'{xmax-xmin+2} {ymax-ymin+2} .1',
+                       scene.get('floor_color','.7 .7 .7 1')))
+    for name,(ax,ay),(bx,by) in room_wall_segments(scene):
+        pose = f'{(ax+bx)/2} {(ay+by)/2} {height/2} 0 0 0'
+        size = f'{abs(bx-ax) or .1} {abs(by-ay) or .1} {height}'
         content.append(box(name,pose,size,scene.get('wall_color','.6 .65 .7 1')))
     for category,color in [('partitions','.65 .55 .40 1'),('obstacles','.2 .4 .8 1')]:
         for body in scene[category]:

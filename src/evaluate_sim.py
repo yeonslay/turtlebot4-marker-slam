@@ -17,7 +17,7 @@ from tf2_ros import Buffer, TransformListener
 from osp_project.core import rotation
 from osp_project.perception import tf_parts
 from osp_project.mission import grid_from_msg, yaw
-from osp_project.sim_world import evaluate_map
+from osp_project.sim_world import evaluate_map, room_wall_segments, scene_bounds
 from osp_project.storage import atomic_write
 from osp_project.experiments import fixed_frame_evaluation, saved_result_evaluation
 
@@ -219,12 +219,15 @@ def plot_trace(output='run'):
     scene_file = output/'scene.json'
     scene = json.loads((scene_file if scene_file.exists() else Path('run/simulation/scene.json')).read_text())
     samples = [json.loads(line) for line in (output/'simulation_trace.jsonl').read_text().splitlines()]
-    width,length = scene['room_size']
+    xmin,xmax,ymin,ymax = scene_bounds(scene)
+    width,length = xmax-xmin,ymax-ymin
     fig,ax = plt.subplots(figsize=(9,11 if length > width else 9))
-    ax.set(xlim=(-width/2-.3,width/2+.3),ylim=(-length/2-.3,length/2+.3),
+    ax.set(xlim=(xmin-.3,xmax+.3),ylim=(ymin-.3,ymax+.3),
            xlabel='World x (m): east +',ylabel='World y (m): north +',
            title=f"{scene['name']}: measured robot trajectory",aspect='equal')
-    ax.plot(np.array([-1,1,1,-1,-1])*width/2,np.array([-1,-1,1,1,-1])*length/2,color='#637580',lw=8)
+    walls = room_wall_segments(scene)
+    corners = [start for _,start,_ in walls]+[walls[-1][2]]
+    ax.plot(*zip(*corners),color='#637580',lw=8)
     for category,color in [('partitions','#b1a181'),('obstacles','#5e89bd')]:
         for body in scene[category]:
             corners = np.array([[-1,-1],[1,-1],[1,1],[-1,1]])*[body['sx']/2,body['sy']/2]
@@ -249,8 +252,7 @@ def plot_map_quality(arrays,scene,metrics,output='run'):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
-    width,length = scene['room_size']
-    extent = [-width/2,width/2,-length/2,length/2]
+    extent = scene_bounds(scene)
     image = np.full((*arrays['truth'].shape,3),.65)
     image[(arrays['estimated']>=0)&(arrays['estimated']<=25)] = [1,1,1]
     image[arrays['estimated']>=65] = [.1,.1,.1]
