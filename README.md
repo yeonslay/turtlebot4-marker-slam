@@ -58,8 +58,19 @@ ROS_DOMAIN_ID=86 python3 -m pytest -q
 
 로봇과 PC의 `ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION`, 시스템 시간을 맞추고 `ros2 topic list -t`로
 `/scan`, `/odom`, `/oakd/rgb/preview/image_raw`, `/oakd/rgb/preview/camera_info`를 확인합니다.
-토픽 이름이 다르면 r32 YAML에서 실제 이름으로 바꿉니다. 마커는 RGB에 보여야 하고, 마커가 붙은 면을
-2D 라이다가 관측할 수 있어야 합니다(라이다 거리로 마커 위치를 계산합니다).
+기본 실행에서는 이 이름을 사용합니다. Nav2와 주행 기록기가 기본 토픽을 구독하므로, 로봇이 다른 이름으로
+발행하면 로봇의 bringup에서 이름을 맞추거나 기본 토픽으로 중계합니다. 예를 들어 라이다가
+`/robot/scan`에 발행되고 `/scan`에는 발행자가 없다면 같은 ROS 도메인의 PC에서 다음을 실행합니다.
+
+```bash
+sudo apt install ros-jazzy-topic-tools
+source /opt/ros/jazzy/setup.bash
+ros2 run topic_tools relay /robot/scan /scan
+```
+
+중계 터미널은 미션 동안 열어 둡니다. 다른 입력도 이름이 다르면 실제 토픽에서 위의 기본 이름으로
+중계한 뒤 사전 점검을 실행합니다. 마커는 RGB에 보여야 하고, 마커가 붙은 면은 2D 라이다가 관측할 수
+있어야 합니다(라이다 거리로 마커 위치를 계산합니다).
 
 ### 2. 사전 점검
 
@@ -119,10 +130,17 @@ ros2 topic echo /osp/status --once --qos-durability transient_local
   `map.pgm`, `map.yaml`이 지도이고, `markers.csv`가 마커 ID와 `map` 프레임 좌표(m)입니다.
 - 실행별 `drive_bag/`에 RGB·깊이 영상, 라이다, 오도메트리·IMU, 속도 명령(`cmd_vel_nav` →
   `cmd_vel_smoothed` → `cmd_vel`), 충돌 감시 상태, 경로, 비용 지도, TF가 함께 기록됩니다. 아래 명령은
-  같은 실행 폴더의 `review/`에 영상과 시간순 센서 표를 만듭니다.
+  저장을 마친 가장 최근 실행을 골라 해당 실행 폴더의 `review/`에 영상과 시간순 센서 표를 만듭니다.
+  미션을 종료한 뒤 프로젝트 루트에서 실행합니다.
 
 ```bash
-python3 script/review_drive.py run/r32_hardware/<run_id>/drive_bag
+source /opt/ros/jazzy/setup.bash
+bag_metadata=$(find run/r32_hardware -mindepth 3 -maxdepth 3 -type f -path '*/drive_bag/metadata.yaml' 2>/dev/null | sort | tail -n 1)
+if [ -n "$bag_metadata" ]; then
+  python3 script/review_drive.py "$(dirname "$bag_metadata")"
+else
+  echo 'run/r32_hardware에 저장을 완료한 drive_bag이 없습니다.'
+fi
 ```
 
 기본 설정은 깊이 장애물 입력을 쓰지 않으므로 스테레오 스트림 없이 출발할 수 있습니다. 깊이를 켠
@@ -271,7 +289,12 @@ Nav2(TurtleBot4 기본 설정)를 쓰며, 실기 설정에서 아래 값을 바�
 그대로 쓰고 제한 시간만 시뮬레이션 시간으로 잽니다. 실행 스크립트는 A6000 서버 호스트에서 돌며, 프로젝트가
 `/work`로 마운트된 GPU 0 컨테이너 `osp-jazzy-gpu0`을 씁니다.
 
+Docker와 NVIDIA Container Toolkit이 준비된 A6000 **호스트**에서 프로젝트 루트로 이동합니다.
+`run_trial.sh`가 호스트에서 실험 YAML을 읽으므로 호스트에도 `python3-yaml`을 설치합니다.
+
 ```bash
+sudo apt update
+sudo apt install python3-yaml
 docker build -t osp-jazzy:local -f resources/Dockerfile resources
 docker create --name osp-jazzy-gpu0 --gpus '"device=0"' --shm-size 2g -v "$PWD":/work osp-jazzy:local sleep infinity
 docker start osp-jazzy-gpu0
