@@ -64,10 +64,11 @@ def render_map(grid, resolution, origin, plan=(), robot=None, trail=(), markers=
 
 
 def render_scan(ranges, angle_min, angle_increment, range_min, range_max, laser_pose, body_radius=.189,
-                view_range=.65):
+                view_range=1.5):
     """Returns within view_range of the robot, drawn in base_link (+x right on screen, +y up)."""
     canvas = np.full((640, 640, 3), (48, 35, 25), np.uint8)
-    scale = 450
+    scale = 290/view_range
+    cv2.circle(canvas, (320, 320), 290, (70, 60, 50), 1)
     center = (320, 320)
     lx, ly, lyaw = laser_pose
     cv2.circle(canvas, center, round(body_radius*scale), (110, 90, 75), 2)

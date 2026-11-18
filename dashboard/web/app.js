@@ -94,7 +94,7 @@ function render(data){
   const pose=data.robot_pose,nav=status.last_navigation_result,collision=data.collision_monitor||{};
   rows('nav-details',[
     ['로봇 위치',pose?`${num(pose[0])}, ${num(pose[1])} m`:'TF 대기'],
-    ['충돌 감시',collision.action||'수신 전',collision.action==='STOP'?'bad':collision.action&&collision.action!=='개입 없음'?'warn':''],
+    ['충돌 감시',collision.action||'개입 기록 없음',collision.action==='STOP'?'bad':collision.action&&collision.action!=='개입 없음'?'warn':''],
     ['Nav2 경로 갱신',`${data.plan_count||0}회`],
     ['마지막 Nav2 결과',nav?`${nav.accepted?'도착':'실패'} · 오차 ${num(nav.position_error_m)} m`:'—',nav&&!nav.accepted?'warn':''],
     ['관측 횟수',status.observed_views??'—'],
@@ -109,7 +109,7 @@ function render(data){
     ['카메라',sec(ages.camera),ages.camera>5?'bad':''],
     ['미션 상태',sec(ages.mission_status),ages.mission_status>statusLimit?'bad':''],
     ['Nav2 경로',sec(ages.plan)],
-    ['충돌 감시',sec(ages.collision_monitor),ages.collision_monitor>3?'bad':''],
+    ['충돌 감시(바뀔 때만 발행)',ages.collision_monitor===undefined?'변화 없음':sec(ages.collision_monitor)],
   ]);
   image('map-image','map-empty',data.map_ready,oldest(ages.map,ages.map_image),visualLimit,'/api/map.png','map-age');
   image('camera-image','camera-empty',data.camera_ready,ages.camera,visualLimit,'/api/camera.jpg','camera-age');

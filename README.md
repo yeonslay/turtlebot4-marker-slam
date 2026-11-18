@@ -129,6 +129,32 @@ python3 script/review_drive.py run/r32_hardware/<run_id>/drive_bag
 경우에만, 로봇 재부팅으로 카메라가 RGB 전용 모드로 돌아가면 로봇을 세운 상태에서 같은 ROS 도메인으로
 `python3 script/enable_oakd_depth.py`를 실행한 뒤 준비합니다.
 
+### 5. 주행 보드 (선택)
+
+주행 상황을 웹 브라우저로 1초마다 보여줍니다. 미션 상태와 현재 목표, 경과·남은 시간, 확정·접근한
+마커, 지도 위의 로봇·Nav2 경로·목표·지나온 길·마커, OAK-D 카메라, 몸체 주변 1.5m LiDAR, 충돌 감시
+상태(바뀔 때만 발행되므로 개입이 없으면 비어 있음), 데이터 수신 시각을 표시합니다. 로봇과 같은 ROS
+네트워크의 PC에서 실행합니다.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+python3 dashboard/robot_board.py
+```
+
+같은 PC에서 <http://127.0.0.1:8766>을 엽니다. 다른 기기에서 보려면 `--host 0.0.0.0`을 붙이고
+`http://<PC의 IP>:8766`을 엽니다(믿을 수 있는 LAN에서만, 인터넷에 공개하지 않습니다). ROS 도메인은
+현재 환경을 따르며 `--domain`, `--namespace`, `--scan`, `--rgb`로 바꿀 수 있습니다. 시뮬레이션에는
+`--sim`을 붙입니다.
+
+기본은 읽기 전용입니다. `--enable-control`을 붙이면 **시작·정지 버튼**이 생기고, 각각 미션의
+`/osp/start`, `/osp/stop` 서비스를 호출합니다. 시작은 미션이 센서·출발 위치·정지 상태를 확인한 뒤에만
+받아들이고, 거절하면 그 이유를 보드에 표시합니다. 버튼 요청은 보드 페이지에서 보낸 토큰 포함 POST만
+받으므로, 페이지를 열거나 새로고침하거나 다른 사이트에서 요청해도 로봇은 움직이지 않습니다.
+
+이 보드는 팀원 저장소 [peter010905/simul](https://github.com/peter010905/simul)의 `dashboard/robot_board.py`를
+이 프로젝트의 토픽과 서비스에 맞게 옮긴 것입니다. 그쪽 로봇에만 있는 몸체 반사 필터 스캔과 런타임 전체를
+띄우는 구동 방식은 빠져 있습니다.
+
 ## 동작 방식
 
 로봇은 **움직이며 지도를 넓히고, 아직 못 본 곳 중 가장 효율 좋은 한 곳을 골라 가서 멈춰 보고,
@@ -300,6 +326,7 @@ bash script/run_trial.sh rnd_a_s6101
 | [`src/origin.py`](src/origin.py), [`src/depth_obstacles.py`](src/depth_obstacles.py) | 출발점 고정, 깊이 장애물(선택) |
 | `src/sim_world.py`, `demo_room.py`, `evaluate_sim.py`, `experiments.py`, `capture_*.py`, `probe.py` | 시뮬레이션 환경 생성·실행·평가 |
 | `src/test_*.py` | 단위 테스트(`test_core`, `test_mission`)와 ROS 통합 테스트(`test_ros`) |
+| [`dashboard/`](dashboard) | 웹 주행 보드(`robot_board.py`)와 그 테스트 |
 | [`resources/`](resources) | launch, 미션·환경 설정, 시험 정의, Nav2 BT, RViz, Dockerfile |
 | [`script/`](script) | 사전 점검, 주행 기록 확인, 시뮬레이션 실행·검증 |
 
@@ -322,6 +349,7 @@ r32 실기 설정의 주요 변경입니다. 근거는 아래 접힌 기록에 �
 | 11-17 | `cabeb29` | 도착 방향 맞추기를 0.25m 안으로, 정체 판정 8초, 시간 초과 종료 사유 구분 |
 | 11-17 | `0b4f855` | MPPI 경로 정렬 가중치 14 → 3 |
 | 11-18 | `1dd5158` | 뒤쪽 목표에서 멈추면 제자리 회전 후 재출발 |
+| 11-18 | `b5317a5` | 웹 주행 보드 추가(팀원 저장소 `peter010905/simul`의 보드를 이 프로젝트에 맞게 옮김) |
 
 <details>
 <summary>개선 기록 상세 (2026-11-15 ~ 11-17)</summary>
