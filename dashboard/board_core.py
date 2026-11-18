@@ -102,7 +102,14 @@ def status_digest(status):
     return {key: status.get(key) for key in STATUS_FIELDS if key in status}
 
 
-def map_cell(grid, resolution, origin, robot):
+def transform_point(point, transform):
+    """Apply a planar TF transform to a point in the source frame."""
+    x, y, yaw = transform
+    c, s = math.cos(yaw), math.sin(yaw)
+    return x + c*point[0] - s*point[1], y + s*point[0] + c*point[1]
+
+
+def map_cell(grid, resolution, origin, robot, *, costmap=False):
     """Occupancy value under base_link, honoring the map origin yaw."""
     if grid is None or robot is None or not math.isfinite(resolution) or resolution <= 0:
         return {'reason': 'map_or_pose_unavailable'}
@@ -115,8 +122,12 @@ def map_cell(grid, resolution, origin, robot):
     if not (0 <= x < width and 0 <= y < height):
         return {'x': x, 'y': y, 'reason': 'outside_map'}
     value = int(grid[y, x])
-    return {'x': x, 'y': y, 'value': value,
-            'reason': 'unknown' if value < 0 else 'occupied' if value > 50 else 'free'}
+    if costmap:
+        reason = ('unknown' if value < 0 else 'lethal' if value >= 100 else
+                  'inscribed' if value == 99 else 'inflated' if value > 0 else 'free')
+    else:
+        reason = 'unknown' if value < 0 else 'occupied' if value > 50 else 'free'
+    return {'x': x, 'y': y, 'value': value, 'reason': reason}
 
 
 def scan_summary(scan):

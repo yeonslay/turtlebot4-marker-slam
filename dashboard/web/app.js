@@ -1,142 +1,275 @@
-const $=id=>document.getElementById(id);
-const sec=v=>v===undefined||v===null?'수신 전':`${Number(v).toFixed(1)}초 전`;
-const oldest=(...values)=>{const known=values.filter(v=>v!==undefined&&v!==null);return known.length?Math.max(...known):undefined};
-const num=(v,d=2)=>v===null||v===undefined?'—':Number(v).toFixed(d);
-const mmss=s=>{if(s===null||s===undefined)return '—';s=Math.max(0,Math.round(s));return `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`};
-let controlToken='',pending=null;
+const byId = id => document.getElementById(id);
+const layerButtons = [...document.querySelectorAll("[data-layer]")];
+const layers = {
+  map: { title: "SLAM 지도", topic: "/map" },
+  global_costmap: { title: "전역 비용 지도", topic: "/global_costmap/costmap" },
+  local_costmap: { title: "로컬 비용 지도", topic: "/local_costmap/costmap" }
+};
+const cellNames = {
+  free: "빈 공간", occupied: "점유", unknown: "미관측", inflated: "팽창 영역",
+  inscribed: "몸체 충돌 범위", lethal: "장애물", outside_map: "격자 밖",
+  map_or_pose_unavailable: "TF 대기"
+};
+let selectedLayer = "map";
+let lastState;
+let controlToken = "";
+let pendingControl;
+let polling = false;
 
-function renderControl(control,status){
-  const enabled=Boolean(control?.enabled);
-  $('robot-controls').hidden=!enabled;
-  if(!enabled){controlToken='';return}
-  controlToken=control.token||'';
-  const state=status.state||'';
-  const busy=pending||control.busy;
-  $('robot-start').disabled=!controlToken||Boolean(busy)||state!=='READY'||Boolean(status.readiness);
-  $('robot-stop').disabled=!controlToken||busy==='stop'||!state||state==='FINISHED';
-  const last=control.last;
-  if(busy){$('control-state').textContent=busy==='start'?'시작 요청 중':'정지 요청 중';$('control-state').className=''}
-  else if(last){
-    $('control-state').textContent=`${last.action==='start'?'시작':'정지'} ${last.success?'수락':'거절'}`;
-    $('control-state').className=last.success?'good':'bad';
-    $('control-detail').textContent=last.message||'';
-  }else{
-    $('control-state').textContent=state==='READY'?(status.readiness?'준비 안 됨':'시작 가능'):'대기';
-    $('control-state').className='';
+function seconds(value) {
+  return value == null ? "수신 전" : `${Math.max(0, value).toFixed(1)}초 전`;
+}
+
+function number(value, digits = 2) {
+  return value == null ? "—" : Number(value).toFixed(digits);
+}
+
+function timeLabel(seconds) {
+  if (seconds == null) return "—";
+  const duration = Math.max(0, Math.round(seconds));
+  return `${Math.floor(duration / 60)}:${String(duration % 60).padStart(2, "0")}`;
+}
+
+function ageLabel(id, value, limit) {
+  const badge = byId(id);
+  badge.textContent = seconds(value);
+  badge.classList.toggle("stale", value != null && value > limit);
+}
+
+function rows(id, items) {
+  byId(id).replaceChildren(...items.flatMap(([name, value, kind]) => {
+    const term = document.createElement("dt");
+    const detail = document.createElement("dd");
+    term.textContent = name;
+    detail.textContent = String(value ?? "—");
+    if (kind) detail.className = kind;
+    return [term, detail];
+  }));
+}
+
+function image(id, empty, ready, url, time) {
+  const target = byId(id);
+  const placeholder = byId(empty);
+  if (ready) {
+    target.src = `${url}?t=${time}`;
+    placeholder.hidden = true;
+    target.onerror = () => {
+      placeholder.hidden = false;
+      target.removeAttribute("src");
+    };
+  } else {
+    target.removeAttribute("src");
+    placeholder.hidden = false;
   }
 }
-async function controlCommand(action){
-  if(!controlToken||pending)return;
-  pending=action;
-  $('robot-start').disabled=true;
-  $('control-detail').textContent=action==='start'?'시작 요청을 보내는 중…':'정지 요청을 보내는 중…';
-  try{
-    const response=await fetch(`/api/control/${action}`,{method:'POST',headers:{'Content-Type':'application/json','X-OSP-Control-Token':controlToken},body:'{}'});
-    const result=await response.json();
-    if(!response.ok)throw new Error(result.error||`HTTP ${response.status}`);
-    $('control-detail').textContent=result.last?.message||'';
-  }catch(error){
-    $('control-state').textContent='요청 확인 필요';$('control-state').className='bad';$('control-detail').textContent=error.message;
-  }finally{pending=null;poll()}
-}
-function rows(id,items){
-  const parent=$(id);parent.replaceChildren();
-  for(const [name,value,kind] of items){
-    const dt=document.createElement('dt'),dd=document.createElement('dd');
-    dt.textContent=name;dd.textContent=String(value??'—');if(kind)dd.className=kind;
-    parent.append(dt,dd);
+
+function renderControl(control, status, statusStale) {
+  const enabled = Boolean(control.enabled);
+  byId("robot-controls").hidden = !enabled;
+  controlToken = enabled ? control.token || "" : "";
+  if (!enabled) return;
+  const busy = pendingControl || control.busy;
+  byId("robot-start").disabled = !controlToken || Boolean(busy) || statusStale
+    || status.state !== "READY" || Boolean(status.readiness);
+  byId("robot-stop").disabled = !controlToken || Boolean(busy) || !status.state || status.state === "FINISHED";
+  const detail = byId("control-detail");
+  if (busy) {
+    detail.textContent = busy === "start" ? "시작 요청 중" : "정지 요청 중";
+  } else if (control.last) {
+    detail.textContent = control.last.message;
+  } else {
+    detail.textContent = status.state === "READY" && !status.readiness ? "시작 가능" : "제어 대기";
   }
 }
-function image(id,empty,ready,age,limit,path,labelId){
-  const img=$(id),placeholder=$(empty);
-  if(ready&&age!==undefined){
-    img.src=`${path}?t=${Date.now()}`;placeholder.hidden=true;
-    img.onerror=()=>{placeholder.hidden=false;img.removeAttribute('src')};
-  }else{placeholder.hidden=false;img.removeAttribute('src')}
-  if(labelId){$(labelId).textContent=sec(age);$(labelId).classList.toggle('stale',age===undefined||age>limit)}
+
+async function controlCommand(action) {
+  if (!controlToken || pendingControl) return;
+  pendingControl = action;
+  byId("robot-start").disabled = true;
+  byId("robot-stop").disabled = true;
+  byId("control-detail").textContent = action === "start" ? "시작 요청 중" : "정지 요청 중";
+  try {
+    const response = await fetch(`/api/control/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OSP-Control-Token": controlToken },
+      body: "{}"
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+    byId("control-detail").textContent = result.last?.message || "응답 수신";
+  } catch (error) {
+    byId("control-detail").textContent = error.message;
+    return;
+  } finally {
+    pendingControl = null;
+  }
+  poll();
 }
-const cellNames={free:'빈 공간',occupied:'점유 셀',unknown:'미관측 셀',outside_map:'지도 밖',map_or_pose_unavailable:'지도 / TF 대기'};
-function render(data){
-  const ages=data.ages_s||{},status=data.status||{},scan=data.scan||{},cell=data.robot_cell||{};
-  const sim=data.mode==='simulation';
-  const statusLimit=sim?10:3,visualLimit=sim?15:5;
-  $('board-title').textContent=sim?'시뮬레이션 주행 보드':'실물 주행 보드';
-  $('board-subtitle').textContent=`${sim?'ROS 시뮬레이션 시간':'실물 ROS'} · ${data.control?.enabled?'보드에서 시작·정지':'읽기 전용'}`;
-  renderControl(data.control,status);
-  const live=(ages.mission_status!==undefined&&ages.mission_status<statusLimit)||(ages.scan!==undefined&&ages.scan<5);
-  $('connection').textContent=live?'ROS 수신 중':'ROS 데이터 대기 / 끊김';
-  $('connection').classList.toggle('offline',!live);
-  const outcome=data.mission_display||{label:'상태 대기',detail:'',kind:''};
-  $('mission-state').textContent=outcome.label;
-  $('mission-state').className=ages.mission_status>statusLimit?'bad':outcome.kind;
-  $('mission-detail').textContent=`${outcome.detail?outcome.detail+' · ':''}상태 ${sec(ages.mission_status)}`;
-  const goal=data.goal;
-  $('goal').textContent=goal?goal.label:'없음';
-  $('goal-detail').textContent=goal?(goal.distance_m===null?'거리 계산 대기':`남은 직선거리 ${num(goal.distance_m)} m`):'다음 목표를 고르는 중이거나 대기';
-  $('clock').textContent=status.elapsed===undefined?'—':`${mmss(status.elapsed)} / ${mmss(status.remaining)}`;
-  $('clock-detail').textContent=status.time_source==='ros'?'시뮬레이션 시간 기준':status.elapsed===undefined?'미션 시작 전':'실제 경과 시간 기준';
-  const markers=data.markers||{seen:[],confirmed:[],approached:[]};
-  $('confirmed').textContent=`${markers.confirmed.length} / 3`;
-  $('confirmed-detail').textContent=markers.confirmed.length?`ID ${markers.confirmed.join(', ')}`:markers.seen.length?`측정 중 ID ${markers.seen.join(', ')}`:'아직 없음';
-  $('approached').textContent=`${markers.approached.length} / 3`;
-  $('approached-detail').textContent=markers.approached.length?`ID ${markers.approached.join(', ')} · 1.9 m 이내 관측`:'1.9 m 이내에서 다시 보면 완료';
-  const found=data.latest_confirmation;
-  if(found&&data.server_time-found.time<15){
-    $('marker-alert').textContent=`마커 확정: ID ${found.ids.join(', ')} · 현재 ${markers.confirmed.length} / 3`;
-    $('marker-alert').hidden=false;
-  }else $('marker-alert').hidden=true;
-  rows('scan-details',[
-    ['LiDAR',sec(ages.scan),ages.scan>3?'bad':''],
-    ['최소 거리',scan.min_range_m===null||scan.min_range_m===undefined?'반사 없음':`${num(scan.min_range_m,3)} m`],
-    ['LiDAR 기준 25 cm 미만',scan.within_25cm_from_laser??'—',scan.within_25cm_from_laser>0?'warn':''],
-    ['로봇 위치 지도 셀',cellNames[cell.reason]||cell.reason||'—',cell.reason==='occupied'?'bad':''],
-  ]);
-  const pose=data.robot_pose,nav=status.last_navigation_result,collision=data.collision_monitor||{};
-  rows('nav-details',[
-    ['로봇 위치',pose?`${num(pose[0])}, ${num(pose[1])} m`:'TF 대기'],
-    ['충돌 감시',collision.action||'개입 기록 없음',collision.action==='STOP'?'bad':collision.action&&collision.action!=='개입 없음'?'warn':''],
-    ['Nav2 경로 갱신',`${data.plan_count||0}회`],
-    ['마지막 Nav2 결과',nav?`${nav.accepted?'도착':'실패'} · 오차 ${num(nav.position_error_m)} m`:'—',nav&&!nav.accepted?'warn':''],
-    ['관측 횟수',status.observed_views??'—'],
-    ['정지 도착 / 정체',`${status.settled_arrivals??'—'} / ${status.translation_stalls??'—'}`,status.translation_stalls>0?'warn':''],
-    ['뒤쪽 목표 회전',status.rear_turns??'—',status.rear_turns>0?'warn':''],
-    ['센서 일시정지',status.health_pauses??'—',status.health_problem?'bad':''],
-    ['보류한 마커',(status.deferred_targets||[]).join(', ')||'없음'],
-  ]);
-  rows('ages',[
-    ['지도 / 그림',sec(oldest(ages.map,ages.map_image)),oldest(ages.map,ages.map_image)>visualLimit?'bad':''],
-    ['로봇 TF',sec(data.pose_age_s),data.pose_age_s>3?'bad':''],
-    ['카메라',sec(ages.camera),ages.camera>5?'bad':''],
-    ['미션 상태',sec(ages.mission_status),ages.mission_status>statusLimit?'bad':''],
-    ['Nav2 경로',sec(ages.plan)],
-    ['충돌 감시(바뀔 때만 발행)',ages.collision_monitor===undefined?'변화 없음':sec(ages.collision_monitor)],
-  ]);
-  image('map-image','map-empty',data.map_ready,oldest(ages.map,ages.map_image),visualLimit,'/api/map.png','map-age');
-  image('camera-image','camera-empty',data.camera_ready,ages.camera,visualLimit,'/api/camera.jpg','camera-age');
-  image('scan-image','scan-empty',data.scan_ready,oldest(ages.scan,ages.scan_image),visualLimit,'/api/scan.png');
-  $('source').textContent=`run ${status.run_id||'—'} · ${data.control?.enabled?'시작·정지 버튼 사용':'읽기 전용'}`;
-  $('domain').textContent=`ROS_DOMAIN_ID ${data.ros_domain_id} · ${data.namespace||'루트 네임스페이스'}`;
-  const warnings=[];
-  if(!live)warnings.push('ROS 데이터가 갱신되지 않습니다. ROS_DOMAIN_ID·RMW와 로봇 bringup, mission.launch.py 실행을 확인하세요.');
-  if(status.state==='READY'&&status.readiness)warnings.push(`미션 준비 안 됨: ${outcome.detail}`);
-  if(status.health_problem)warnings.push(`센서 문제로 일시정지: ${status.health_problem}`);
-  if(collision.action==='STOP')warnings.push('Nav2 충돌 감시가 STOP 상태입니다.');
-  if(live&&ages.map!==undefined&&ages.map>visualLimit)warnings.push('지도가 갱신되지 않습니다. 표시된 경로는 오래된 지도 기준입니다.');
-  if(live&&data.pose_age_s!==null&&data.pose_age_s>3)warnings.push('map→base_link TF가 3초 넘게 갱신되지 않았습니다.');
-  $('warning').textContent=warnings.join(' ');$('warning').hidden=!warnings.length;
+
+function renderMap(data) {
+  const selection = layers[selectedLayer];
+  const layer = data?.map_layers?.[selectedLayer];
+  const age = data?.ages_s?.[selectedLayer];
+  const limit = data?.mode === "simulation" ? 15 : 5;
+  const source = layer?.topic || selection.topic;
+  byId("map-source").textContent = layer?.frame_id ? `${source} · ${layer.frame_id}` : source;
+  byId("map-empty").textContent = `${source} 수신 대기`;
+  byId("map-image").alt = `실시간 ${selection.title}`;
+  byId("map-geometry").textContent = layer?.ready
+    ? `${number(layer.width_m, 1)} × ${number(layer.height_m, 1)}m · ${number(layer.resolution, 3)}m/셀`
+    : "격자 수신 대기";
+  const cell = layer?.robot_cell;
+  byId("map-cell").textContent = cell
+    ? `로봇 위치 · ${cellNames[cell.reason] ?? cell.reason}${cell.value == null ? "" : ` (${cell.value})`}`
+    : "로봇 위치 셀 대기";
+  const notices = [];
+  if (age != null && age > limit) notices.push("선택한 지도 데이터가 갱신되지 않고 있습니다.");
+  if (layer?.aligned === false) notices.push("지도 좌표 변환 대기 중입니다. 경로·목표·마커 표시를 숨겼습니다.");
+  if (layer?.pose_available === false) notices.push("로봇 위치 TF를 기다리는 중입니다.");
+  const notice = byId("map-notice");
+  notice.hidden = !notices.length;
+  notice.textContent = notices.join(" ");
+  byId("slam-legend").hidden = selectedLayer !== "map";
+  for (const item of document.querySelectorAll(".cost-legend")) item.hidden = selectedLayer === "map";
+  for (const button of layerButtons) button.setAttribute("aria-pressed", String(button.dataset.layer === selectedLayer));
+  ageLabel("map-age", age, limit);
+  image("map-image", "map-empty", layer?.ready, `/api/${selectedLayer}.png`, data?.server_time);
 }
-async function poll(){
-  try{
-    const response=await fetch('/api/state',{cache:'no-store'});
-    if(!response.ok)throw new Error(`HTTP ${response.status}`);
-    render(await response.json());
-  }catch(error){
-    $('robot-start').disabled=true;
-    $('connection').textContent='보드 서버 연결 끊김';$('connection').classList.add('offline');
-    $('warning').textContent=`보드 서버 응답 없음: ${error.message}`;$('warning').hidden=false;
+
+function renderMarkers(markers, found, serverTime) {
+  const { seen = [], confirmed = [], approached = [] } = markers;
+  byId("marker-progress").textContent = `확정 ${confirmed.length} / 3 · 접근 ${approached.length} / 3`;
+  const ids = [...new Set([...seen, ...confirmed, ...approached])].sort((a, b) => a - b);
+  const list = byId("marker-list");
+  list.replaceChildren(...ids.map(id => {
+    const item = document.createElement("li");
+    const done = approached.includes(id);
+    const fixed = confirmed.includes(id);
+    item.className = done ? "good" : fixed ? "warn" : "muted";
+    item.textContent = `ID ${id} · ${done ? "접근" : fixed ? "확정" : "측정 중"}`;
+    return item;
+  }));
+  const alert = byId("marker-alert");
+  alert.hidden = !found || serverTime - found.time >= 12;
+  if (!alert.hidden) {
+    const message = `마커 확정 · ID ${found.ids.join(", ")}`;
+    if (alert.textContent !== message) alert.textContent = message;
   }
 }
-$('map-fullscreen').addEventListener('click',()=>$('map-frame').requestFullscreen?.());
-$('robot-start').addEventListener('click',()=>controlCommand('start'));
-$('robot-stop').addEventListener('click',()=>controlCommand('stop'));
-poll();setInterval(poll,1000);
+
+function renderDiagnostics(data) {
+  const { ages_s: ages = {}, planning = {}, status = {}, scan = {} } = data;
+  rows("scan-details", [
+    ["최소 반사 거리", scan.min_range_m == null ? "—" : `${number(scan.min_range_m, 3)}m`],
+    ["LiDAR에서 25cm 미만", scan.within_25cm_from_laser, scan.within_25cm_from_laser > 0 ? "warn" : ""],
+    ["유효 반사점", scan.valid_returns]
+  ]);
+  rows("planning-details", [
+    ["경계 / 관측 위치 후보", `${planning.frontier_candidates ?? "—"} / ${planning.surface_candidates ?? "—"}`],
+    ["선택 가능한 후보", planning.feasible_candidates],
+    ["비용 지도로 제외된 셀", planning.nav2_filtered_goal_cells],
+    ["시간 부족으로 제외된 후보", planning.out_of_time_candidates],
+    ["현재 목표에서 예상하는 새 면", planning.expected_new_surface_samples],
+    ["후보 제외 사유", planning.rejection_reason]
+  ]);
+  const pose = data.robot_pose;
+  const nav = status.last_navigation_result;
+  rows("nav-details", [
+    ["로봇 위치", pose ? `${number(pose[0])}, ${number(pose[1])}m` : "TF 대기"],
+    ["Nav2 경로 갱신", `${data.plan_count ?? 0}회`],
+    ["마지막 도착 판정", nav ? `${nav.accepted ? "도착" : "실패"} · 오차 ${number(nav.position_error_m)}m` : "—"],
+    ["관측 횟수", status.observed_views],
+    ["정지 도착 / 이동 정체", `${status.settled_arrivals ?? "—"} / ${status.translation_stalls ?? "—"}`],
+    ["뒤쪽 목표 회전 / 센서 일시정지", `${status.rear_turns ?? "—"} / ${status.health_pauses ?? "—"}`],
+    ["보류한 마커", (status.deferred_targets || []).join(", ") || "없음"]
+  ]);
+  rows("ages", [
+    ["SLAM 지도", seconds(ages.map)],
+    ["전역 비용 지도", seconds(ages.global_costmap)],
+    ["로컬 비용 지도", seconds(ages.local_costmap)],
+    ["로봇 TF", seconds(data.pose_age_s)],
+    ["RGB / LiDAR", `${seconds(ages.camera)} / ${seconds(ages.scan)}`],
+    ["미션 상태 / Nav2 경로", `${seconds(ages.mission_status)} / ${seconds(ages.plan)}`]
+  ]);
+}
+
+function render(data) {
+  const { ages_s: ages = {}, status = {}, mission_display: mission = {}, collision_monitor: collision, goal } = data;
+  const sim = data.mode === "simulation";
+  const stateLimit = sim ? 10 : 3;
+  const statusStale = ages.mission_status != null && ages.mission_status > stateLimit;
+  const live = ages.mission_status < stateLimit || ages.scan < 5;
+  const control = data.control || {};
+  byId("board-subtitle").textContent = `${sim ? "시뮬레이션" : "실기"} · ${control.enabled ? "미션 제어 사용" : "읽기 전용"}`;
+  byId("connection").textContent = live ? "ROS 수신 중" : "ROS 데이터 대기";
+  byId("connection").classList.toggle("offline", !live);
+  byId("mission-state").textContent = mission.label || "수신 대기";
+  byId("mission-state").className = statusStale ? "bad" : mission.kind || "";
+  byId("mission-detail").textContent = [mission.detail, seconds(ages.mission_status)].filter(Boolean).join(" · ");
+  byId("clock").textContent = `${timeLabel(status.elapsed)} / ${timeLabel(status.remaining)}`;
+  byId("clock-detail").textContent = status.elapsed == null ? "미션 시작 전" : status.time_source === "ros" ? "시뮬레이션 시간" : "실제 경과 시간";
+  byId("collision-state").textContent = collision?.action || "이벤트 대기";
+  byId("collision-state").className = collision?.action === "STOP" ? "bad" : collision?.action_type > 0 ? "warn" : "";
+  byId("collision-detail").textContent = collision
+    ? [collision.polygon, seconds(ages.collision_monitor)].filter(Boolean).join(" · ")
+    : "상태가 바뀔 때 수신";
+  byId("goal").textContent = goal?.label || "현재 목표 없음";
+  byId("goal-distance").textContent = goal?.distance_m == null ? "—" : `${number(goal.distance_m)}m`;
+  byId("goal-detail").textContent = goal
+    ? `목표 좌표 ${number(goal.x)}, ${number(goal.y)}m · 직선거리 표시`
+    : "다음 목표 계산 또는 대기 중";
+  renderControl(control, status, statusStale);
+  renderMarkers(data.markers || {}, data.latest_confirmation, data.server_time);
+  renderMap(data);
+  ageLabel("camera-age", ages.camera, sim ? 15 : 5);
+  ageLabel("scan-age", ages.scan, sim ? 15 : 5);
+  image("camera-image", "camera-empty", data.camera_ready, "/api/camera.jpg", data.server_time);
+  image("scan-image", "scan-empty", data.scan_ready, "/api/scan.png", data.server_time);
+  renderDiagnostics(data);
+  byId("source").textContent = `실행 ${status.run_id || "—"}`;
+  byId("domain").textContent = `ROS_DOMAIN_ID ${data.ros_domain_id} · ${data.namespace || "기본 네임스페이스"}`;
+  const warnings = [];
+  if (!live) warnings.push("ROS 데이터를 기다리는 중입니다. ROS 도메인과 미션 실행 상태를 확인하세요.");
+  if (status.health_problem) warnings.push(mission.detail || `센서 일시정지 · ${status.health_problem}`);
+  if (statusStale && live) warnings.push("미션 상태가 갱신되지 않고 있습니다.");
+  if (collision?.action === "STOP") warnings.push("Nav2 충돌 감시가 정지 상태입니다.");
+  byId("warning").textContent = warnings.join(" ");
+  byId("warning").hidden = !warnings.length;
+}
+
+async function poll() {
+  if (polling) return;
+  polling = true;
+  try {
+    const response = await fetch("/api/state", { cache: "no-store" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    lastState = await response.json();
+    render(lastState);
+  } catch (error) {
+    byId("robot-start").disabled = true;
+    byId("connection").textContent = "보드 연결 끊김";
+    byId("connection").classList.add("offline");
+    byId("warning").textContent = `보드 서버 응답 없음 · ${error.message}`;
+    byId("warning").hidden = false;
+  } finally {
+    polling = false;
+  }
+}
+
+for (const button of layerButtons) {
+  button.addEventListener("click", () => {
+    selectedLayer = button.dataset.layer;
+    renderMap(lastState);
+  });
+}
+byId("map-fullscreen").addEventListener("click", () => {
+  if (document.fullscreenElement) document.exitFullscreen?.();
+  else byId("map-panel").requestFullscreen?.();
+});
+document.addEventListener("fullscreenchange", () => {
+  byId("map-fullscreen").textContent = document.fullscreenElement ? "전체 화면 닫기" : "전체 화면";
+});
+byId("robot-start").addEventListener("click", () => controlCommand("start"));
+byId("robot-stop").addEventListener("click", () => controlCommand("stop"));
+poll();
+setInterval(poll, 1000);

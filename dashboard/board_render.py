@@ -13,53 +13,65 @@ TRAIL = (104, 203, 93)    # driven path, green
 ROBOT = (90, 90, 255)     # robot, red
 MARKER = {'seen': (150, 150, 150), 'confirmed': (20, 160, 255), 'approached': (110, 235, 140)}
 SIZE = 720
+COST_LOW = (152, 154, 175)
+COST_HIGH = (44, 126, 247)
+COST_INSCRIBED = (117, 68, 237)
+COST_LETHAL = (31, 23, 159)
 
 
-def render_map(grid, resolution, origin, plan=(), robot=None, trail=(), markers=(), goal=None, title=''):
-    """Draw the occupancy grid with plan, goal, trail, robot and markers in map coordinates."""
-    canvas = np.full((SIZE, SIZE, 3), BLUE, np.uint8)
+def render_map(grid, resolution, origin, plan=(), robot=None, trail=(), markers=(), goal=None, *, costmap=False):
+    """Draw an occupancy or Nav2 cost grid with overlays in that grid's frame."""
     height, width = grid.shape
-    scale = min(680/width, 620/height)
+    padding = 20
+    usable = SIZE-2*padding
+    scale = min(usable/width, usable/height)
     size = (max(1, round(width*scale)), max(1, round(height*scale)))
-    left, top = (SIZE-size[0])//2, 70+(620-size[1])//2
+    canvas = np.full((size[1]+2*padding, size[0]+2*padding, 3), BLUE, np.uint8)
+    view = canvas[padding:-padding, padding:-padding]
     colors = np.full((*grid.shape, 3), BLUE, np.uint8)
-    colors[(grid >= 0) & (grid <= 50)] = FREE
-    colors[grid > 50] = OCCUPIED
-    canvas[top:top+size[1], left:left+size[0]] = cv2.resize(colors[::-1], size, interpolation=cv2.INTER_NEAREST)
+    if costmap:
+        colors[grid == 0] = FREE
+        inflated = (grid > 0) & (grid < 99)
+        weight = (grid[inflated][:, None]-1) / 97.
+        colors[inflated] = np.array(COST_LOW) + weight*(np.array(COST_HIGH)-COST_LOW)
+        colors[grid == 99] = COST_INSCRIBED
+        colors[grid >= 100] = COST_LETHAL
+    else:
+        colors[(grid >= 0) & (grid <= 50)] = FREE
+        colors[grid > 50] = OCCUPIED
+    view[:] = cv2.resize(colors[::-1], size, interpolation=cv2.INTER_NEAREST)
     ox, oy, yaw = origin
     c, s = math.cos(yaw), math.sin(yaw)
 
     def pixel(point):
         dx, dy = point[0]-ox, point[1]-oy
         gx, gy = (c*dx+s*dy)/resolution, (-s*dx+c*dy)/resolution
-        return round(left+gx*size[0]/width), round(top+(height-gy)*size[1]/height)
+        return round(gx*size[0]/width), round((height-gy)*size[1]/height)
 
     def line(points, color, thickness):
         if len(points) > 1:
-            cv2.polylines(canvas, [np.array([pixel(p) for p in points], np.int32)], False, color, thickness, cv2.LINE_AA)
+            cv2.polylines(view, [np.array([pixel(p) for p in points], np.int32)], False, color, thickness, cv2.LINE_AA)
 
     line(list(trail), TRAIL, 2)
     line(list(plan), PLAN, 3)
     if goal is not None and goal.get('x') is not None:
         point = pixel((goal['x'], goal['y']))
-        cv2.circle(canvas, point, 7, GOAL, 2)
+        cv2.circle(view, point, 7, GOAL, 2)
         if goal.get('yaw') is not None:
             tip = pixel((goal['x']+.35*math.cos(goal['yaw']), goal['y']+.35*math.sin(goal['yaw'])))
-            cv2.arrowedLine(canvas, point, tip, GOAL, 2, tipLength=.35)
+            cv2.arrowedLine(view, point, tip, GOAL, 2, tipLength=.35)
     for marker in markers:
         kind = 'approached' if marker['approached'] else 'confirmed' if marker['confirmed'] else 'seen'
         point = pixel((marker['x'], marker['y']))
-        cv2.circle(canvas, point, 8, MARKER[kind], 2)
-        cv2.putText(canvas, str(marker['id']), (point[0]+10, point[1]+5), cv2.FONT_HERSHEY_SIMPLEX, .55,
+        cv2.circle(view, point, 8, MARKER[kind], 2)
+        cv2.putText(view, str(marker['id']), (point[0]+10, point[1]+5), cv2.FONT_HERSHEY_SIMPLEX, .55,
                     MARKER[kind], 2, cv2.LINE_AA)
     if robot is not None:
         point = pixel(robot)
-        cv2.circle(canvas, point, 7, ROBOT, -1)
-        cv2.arrowedLine(canvas, point, pixel((robot[0]+.45*math.cos(robot[2]), robot[1]+.45*math.sin(robot[2]))),
+        cv2.circle(view, point, 9, (252, 245, 229), 2, cv2.LINE_AA)
+        cv2.circle(view, point, 7, ROBOT, -1)
+        cv2.arrowedLine(view, point, pixel((robot[0]+.45*math.cos(robot[2]), robot[1]+.45*math.sin(robot[2]))),
                         ROBOT, 2, tipLength=.3)
-    cv2.putText(canvas, 'LIVE MAP / NAV2 PLAN', (20, 30), cv2.FONT_HERSHEY_SIMPLEX, .65, (255, 246, 225), 1, cv2.LINE_AA)
-    if title:
-        cv2.putText(canvas, title, (20, 55), cv2.FONT_HERSHEY_SIMPLEX, .5, (255, 246, 225), 1, cv2.LINE_AA)
     return canvas
 
 

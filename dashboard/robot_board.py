@@ -16,13 +16,20 @@ import threading
 import time
 
 from board_core import (COLLISION_ACTIONS, goal_summary, map_cell, marker_summary, mission_display,
-                        scan_summary, status_digest, topic, valid_request)
+                        scan_summary, status_digest, topic, transform_point, valid_request)
 
 HERE = Path(__file__).resolve().parent
 STATIC = {'/': ('index.html', 'text/html; charset=utf-8'), '/index.html': ('index.html', 'text/html; charset=utf-8'),
           '/app.js': ('app.js', 'text/javascript; charset=utf-8'), '/style.css': ('style.css', 'text/css; charset=utf-8')}
 IMAGES = {'/api/map.png': ('map_png', 'image/png'), '/api/camera.jpg': ('camera_jpeg', 'image/jpeg'),
+          '/api/global_costmap.png': ('global_costmap_png', 'image/png'),
+          '/api/local_costmap.png': ('local_costmap_png', 'image/png'),
           '/api/scan.png': ('scan_png', 'image/png')}
+MAP_TOPICS = {'map': 'map', 'global_costmap': 'global_costmap/costmap',
+              'local_costmap': 'local_costmap/costmap'}
+PLANNING_FIELDS = ('frontier_candidates', 'surface_candidates', 'feasible_candidates',
+                   'nav2_filtered_goal_cells', 'out_of_time_candidates', 'expected_new_surface_samples',
+                   'rejection_reason')
 
 
 def yaw_of(q):
@@ -152,7 +159,9 @@ def run(args):
             latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                                  durability=DurabilityPolicy.TRANSIENT_LOCAL)
             base = args.namespace
-            self.create_subscription(OccupancyGrid, topic(base, 'map'), self.on_map, latched)
+            for name, source in MAP_TOPICS.items():
+                self.create_subscription(OccupancyGrid, topic(base, source),
+                                         lambda message, *, layer=name: self.on_map(message, layer), latched)
             self.create_subscription(LaserScan, topic(base, args.scan), self.on_scan, qos_profile_sensor_data)
             self.create_subscription(String, topic(base, 'osp/status'), self.on_status, latched)
             self.create_subscription(CollisionMonitorState, topic(base, 'collision_monitor_state'), self.on_collision, 10)
@@ -161,7 +170,8 @@ def run(args):
             self.create_timer(1.0, self.render)
 
         def reset(self):
-            self.grid = self.scan = self.collision = None
+            self.grids = {}
+            self.scan = self.collision = None
             self.status = {}
             self.plan, self.plan_count = [], 0
             self.trail = []
@@ -169,6 +179,9 @@ def run(args):
             self.latest_confirmation = None
             self.timestamps = {}
             self.map_png = self.camera_jpeg = self.scan_png = None
+            self.global_costmap_png = self.local_costmap_png = None
+            self.map_layers = {name: {'topic': topic(args.namespace, source), 'ready': False}
+                               for name, source in MAP_TOPICS.items()}
             self.robot_pose = self.pose_age_s = None
             self.cell = {'reason': 'map_or_pose_unavailable'}
             self.run_id = None
@@ -176,16 +189,16 @@ def run(args):
         def mark(self, name):
             self.timestamps[name] = time.time()
 
-        def on_map(self, message):
+        def on_map(self, message, layer):
             with self.lock:
-                source = message.header.stamp.sec + message.header.stamp.nanosec/1e9
-                previous = getattr(self, 'last_map_source_s', None)
-                if args.sim and previous is not None and source < previous-1:
-                    # A new Gazebo run rewound /clock: drop the previous run.
-                    self.reset()
-                self.last_map_source_s = source
-                self.grid = message
-                self.mark('map')
+                if layer == 'map' and args.sim:
+                    source = message.header.stamp.sec + message.header.stamp.nanosec/1e9
+                    previous = getattr(self, 'last_map_source_s', None)
+                    if previous is not None and source < previous-1:
+                        self.reset()
+                    self.last_map_source_s = source
+                self.grids[layer] = message
+                self.mark(layer)
 
         def on_scan(self, message):
             with self.lock:
@@ -245,11 +258,65 @@ def run(args):
             stamped = self.tf.lookup_transform(target, source, Time())
             tr = stamped.transform
             stamp = stamped.header.stamp.sec + stamped.header.stamp.nanosec/1e9
-            return (tr.translation.x, tr.translation.y, yaw_of(tr.rotation)), self.get_clock().now().nanoseconds/1e9 - stamp
+            age = self.get_clock().now().nanoseconds/1e9 - stamp if stamp else 0.
+            return (tr.translation.x, tr.translation.y, yaw_of(tr.rotation)), age
+
+        def latest_pose(self, target, source):
+            try:
+                pose, age = self.lookup(target, source)
+            except Exception:
+                return None, None
+            if not -.5 <= age <= 3:
+                pose = None
+            return pose, age
+
+        def render_layer(self, layer, grid, pose, plan, trail, markers, goal):
+            info, frame = grid.info, grid.header.frame_id
+            if not frame or info.width <= 0 or info.height <= 0 or not math.isfinite(info.resolution) or info.resolution <= 0:
+                return
+            if len(grid.data) != info.width*info.height:
+                return
+            aligned = True
+            if frame != args.map_frame:
+                pose, _ = self.latest_pose(frame, args.base_frame)
+                transform, _ = self.latest_pose(frame, args.map_frame)
+                aligned = transform is not None
+                if aligned:
+                    plan = [transform_point(point, transform) for point in plan]
+                    trail = [transform_point(point, transform) for point in trail]
+                    projected = []
+                    for marker in markers:
+                        x, y = transform_point((marker['x'], marker['y']), transform)
+                        projected.append(dict(marker, x=x, y=y))
+                    markers = projected
+                    if goal is not None and goal.get('x') is not None:
+                        x, y = transform_point((goal['x'], goal['y']), transform)
+                        yaw = goal.get('yaw')
+                        goal = dict(goal, x=x, y=y, yaw=None if yaw is None else yaw+transform[2])
+                else:
+                    plan = trail = markers = ()
+                    goal = None
+            origin = (info.origin.position.x, info.origin.position.y, yaw_of(info.origin.orientation))
+            cells = np.asarray(grid.data, dtype=np.int16).reshape(info.height, info.width)
+            costmap = layer != 'map'
+            image = render_map(cells, info.resolution, origin, plan, pose, trail, markers, goal, costmap=costmap)
+            ok, png = cv2.imencode('.png', image)
+            if ok:
+                cell = map_cell(cells, info.resolution, origin, pose, costmap=costmap)
+                with self.lock:
+                    setattr(self, layer+'_png', png.tobytes())
+                    self.map_layers[layer] = {
+                        'topic': topic(args.namespace, MAP_TOPICS[layer]), 'ready': True,
+                        'frame_id': frame, 'resolution': info.resolution, 'aligned': aligned,
+                        'pose_available': pose is not None, 'robot_cell': cell,
+                        'width_m': info.width*info.resolution, 'height_m': info.height*info.resolution}
+                    if layer == 'map':
+                        self.cell = cell
+                    self.mark(layer+'_image')
 
         def render(self):
             with self.lock:
-                grid, scan, plan, status = self.grid, self.scan, list(self.plan), self.status
+                grids, scan, plan, status = dict(self.grids), self.scan, list(self.plan), self.status
             if scan is not None:
                 try:
                     laser, _ = self.lookup(args.base_frame, scan.header.frame_id)
@@ -262,34 +329,17 @@ def run(args):
                             self.mark('scan_image')
                 except Exception as exc:
                     self.get_logger().warning(f'Board LiDAR view unavailable: {exc}', throttle_duration_sec=10.)
-            pose, age = None, None
-            try:
-                pose, age = self.lookup(args.map_frame, args.base_frame)
-                if age > 3 or age < -.5:
-                    pose = None
-            except Exception:
-                pass
+            pose, age = self.latest_pose(args.map_frame, args.base_frame)
             with self.lock:
                 self.pose_age_s, self.robot_pose = age, pose
                 if pose is not None and (not self.trail or math.dist(self.trail[-1], pose[:2]) > .05):
                     self.trail.append(pose[:2])
                     self.trail = self.trail[-5000:]
                 trail = list(self.trail)
-            if grid is None:
-                return
-            info = grid.info
-            origin = (info.origin.position.x, info.origin.position.y, yaw_of(info.origin.orientation))
-            cells = np.asarray(grid.data, dtype=np.int16).reshape(info.height, info.width)
-            markers = marker_summary(status)
+            markers = marker_summary(status)['points']
             goal = goal_summary(status, pose)
-            title = f'PLAN #{self.plan_count}' + (f'   GOAL {goal["kind"]}' if goal else '')
-            frame = render_map(cells, info.resolution, origin, plan, pose, trail, markers['points'], goal, title)
-            ok, png = cv2.imencode('.png', frame)
-            with self.lock:
-                self.cell = map_cell(cells, info.resolution, origin, pose)
-                if ok:
-                    self.map_png = png.tobytes()
-                    self.mark('map_image')
+            for layer, grid in grids.items():
+                self.render_layer(layer, grid, pose, plan, trail, markers, goal)
 
         def snapshot(self):
             with self.lock:
@@ -298,16 +348,19 @@ def run(args):
                 snapshot = {
                     'collision_monitor': self.collision, 'robot_cell': self.cell, 'robot_pose': pose,
                     'pose_age_s': self.pose_age_s, 'plan_count': self.plan_count,
+                    'map_layers': dict(self.map_layers),
                     'latest_confirmation': self.latest_confirmation,
                     'camera_ready': self.camera_jpeg is not None, 'map_ready': self.map_png is not None,
                     'scan_ready': self.scan_png is not None}
             now = time.time()
+            planning = status.get('planning') or {}
             snapshot.update({
                 'server_time': now, 'mode': 'simulation' if args.sim else 'hardware',
                 'namespace': args.namespace, 'ros_domain_id': os.environ.get('ROS_DOMAIN_ID', '0'),
                 'status': status_digest(status), 'mission_display': mission_display(status),
                 'markers': {k: v for k, v in marker_summary(status).items() if k != 'points'},
                 'goal': goal_summary(status, pose), 'scan': scan,
+                'planning': {key: planning[key] for key in PLANNING_FIELDS if key in planning},
                 'ages_s': {name: round(now-stamp, 1) for name, stamp in ages.items()},
                 'control': control.snapshot() if control else {'enabled': False}})
             return snapshot

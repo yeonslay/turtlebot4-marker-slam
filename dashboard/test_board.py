@@ -12,8 +12,9 @@ import numpy as np
 import pytest
 
 from board_core import (goal_summary, map_cell, marker_summary, mission_display, scan_summary,
-                        status_digest, topic, valid_request)
-from board_render import MARKER, ROBOT, render_map, render_scan
+                        status_digest, topic, transform_point, valid_request)
+from board_render import (BLUE, COST_HIGH, COST_INSCRIBED, COST_LETHAL, COST_LOW, FREE, MARKER, ROBOT,
+                          render_map, render_scan)
 from robot_board import BoardControl, make_handler
 
 
@@ -75,6 +76,17 @@ def test_robot_cell_follows_the_rotated_map_origin():
     assert map_cell(grid, .1, (0., 0., 0.), None)['reason'] == 'map_or_pose_unavailable'
 
 
+def test_costmap_cells_keep_their_cost_semantics_and_use_the_layer_frame():
+    grid = np.array([[-1, 0, 61, 99, 100]], dtype=np.int16)
+    map_to_odom = (4., 1., math.pi/2)
+    origin = (4., 1., math.pi/2)
+    for column, reason in enumerate(('unknown', 'free', 'inflated', 'inscribed', 'lethal')):
+        local_point = transform_point((column+.5, .5), map_to_odom)
+        assert local_point == pytest.approx((3.5, 1.5+column))
+        cell = map_cell(grid, 1., origin, local_point, costmap=True)
+        assert cell == {'x': column, 'y': 0, 'value': int(grid[0, column]), 'reason': reason}
+
+
 def test_scan_summary_counts_only_valid_returns():
     scan = SimpleNamespace(ranges=[.2, .3, float('inf'), .05, 20.], range_min=.15, range_max=12.,
                            header=SimpleNamespace(frame_id='rplidar_link'))
@@ -106,7 +118,8 @@ def test_only_same_origin_json_with_the_token_can_command():
 def board():
     control = SimpleNamespace(token='secret', request=Mock(return_value={'enabled': True, 'last': None}))
     monitor = SimpleNamespace(snapshot=lambda: {'status': {'state': 'READY'}}, lock=threading.RLock(),
-                              map_png=None, camera_jpeg=b'jpeg', scan_png=None)
+                              map_png=None, global_costmap_png=b'global', local_costmap_png=None,
+                              camera_jpeg=b'jpeg', scan_png=None)
     server = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(monitor, control))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -130,9 +143,12 @@ def test_page_state_and_images_are_served(board):
         assert json.load(result) == {'status': {'state': 'READY'}}
     with urlopen(url + '/api/camera.jpg') as result:
         assert result.read() == b'jpeg' and result.headers['Content-Type'] == 'image/jpeg'
-    with pytest.raises(HTTPError) as error:
-        urlopen(url + '/api/map.png')
-    assert error.value.code == 503
+    with urlopen(url + '/api/global_costmap.png?t=1') as result:
+        assert result.read() == b'global' and result.headers['Content-Type'] == 'image/png'
+    for path in ('/api/map.png', '/api/local_costmap.png'):
+        with pytest.raises(HTTPError) as error:
+            urlopen(url + path)
+        assert error.value.code == 503
 
 
 def test_get_and_cross_origin_requests_never_command(board):
@@ -220,13 +236,22 @@ def test_map_drawing_puts_the_robot_and_markers_on_their_cells():
                        markers=[{'id': 7, 'x': 3., 'y': 1., 'confirmed': True, 'approached': True}],
                        goal={'x': 3., 'y': 3., 'yaw': 0.})
     assert image.shape == (720, 720, 3)
-    scale = min(680/40, 620/40)
-    left, top = (720-round(40*scale))//2, 70+(620-round(40*scale))//2
+    scale = 680/40
+    left = top = 20
     def pixel(x, y):
         return round(left+x/.1*scale), round(top+(40-y/.1)*scale)
     rx, ry = pixel(2., 2.)
     assert tuple(image[ry, rx]) == ROBOT
     assert (image == np.array(MARKER['approached'], np.uint8)).all(axis=2).any()
+
+
+def test_costmap_palette_draws_all_codes_and_clips_an_out_of_range_goal():
+    grid = np.array([[-1, 0, 1, 98, 99, 100]], dtype=np.int16)
+    image = render_map(grid, 1., (0., 0., 0.), goal={'x': -.1, 'y': .5}, costmap=True)
+    mid = image.shape[0]//2
+    assert tuple(image[mid, 12]) == BLUE
+    colors = [tuple(image[mid, 20+int((column+.5)*680/6)]) for column in range(6)]
+    assert colors == [BLUE, FREE, COST_LOW, COST_HIGH, COST_INSCRIBED, COST_LETHAL]
 
 
 def test_scan_view_draws_near_returns_only():
