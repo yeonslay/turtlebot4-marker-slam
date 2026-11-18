@@ -399,12 +399,17 @@ def observed_surface_mask(surfaces,observations):
     return covered
 
 
-def camera_surface_evidence(grid,poses,max_range):
+def camera_surface_evidence(grid,poses,max_range,oblique_walls=False):
     """Require consecutive processed views and a clear patch around the face."""
     surfaces = surface_samples(grid)
     # Hough segment centers slide as SLAM fills a wall. Record its actually
     # visible occupied interval, not just one unstable representative center.
+    min_cosine = .65
     if len(surfaces):
+        # Only long walls receive oblique transit credit. Keep box faces strict.
+        if oblique_walls:
+            wall = surface_weights(grid,surfaces,2.,oriented=True) == 1.
+            min_cosine = np.tile(np.where(wall,.45,.65),5)
         dense = []
         for offset in (-.4,-.2,0.,.2,.4):
             shifted = surfaces.copy()
@@ -417,16 +422,18 @@ def camera_surface_evidence(grid,poses,max_range):
             r,c = grid.index(*(point[:2]-point[2:]*.05))
             known.append(grid.inside(r,c) and occupied_distance[r,c]<=.10)
         surfaces = surfaces[known]
+        if oblique_walls:
+            min_cosine = min_cosine[known]
     valid = np.ones(len(surfaces),dtype=bool)
     for pose in poses:
-        valid &= visible_surface_patches(grid,surfaces,pose,max_range)
+        valid &= visible_surface_patches(grid,surfaces,pose,max_range,min_cosine)
     return surfaces[valid]
 
 
-def visible_surface_patches(grid,surfaces,pose,max_range):
+def visible_surface_patches(grid,surfaces,pose,max_range,min_cosine=.65):
     valid = visible_surfaces(grid,surfaces,pose,max_range)
     delta = np.asarray(pose[:2])-surfaces[:,:2]
-    valid &= np.sum(delta*surfaces[:,2:],axis=1)/np.maximum(np.linalg.norm(delta,axis=1),.001)>.65
+    valid &= np.sum(delta*surfaces[:,2:],axis=1)/np.maximum(np.linalg.norm(delta,axis=1),.001)>min_cosine
     for i in np.flatnonzero(valid):
         point,normal = surfaces[i,:2],surfaces[i,2:]
         tangent = np.array([-normal[1],normal[0]])
@@ -1006,7 +1013,7 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
                       object_completion_range=0.,confirmed_box_discount=1.,approach_views=(),observed_surfaces=None,
                       complete_nearby_object=False,global_object_revisit=False,face_revisit=None,object_commitment=None,region_sweep=None,simple_remaining=None,
                       frontier_block_radius=.65,detour_costmap=None,detour_side='either',
-                      allow_detour=True,detour_reference_yaw=None,allow_look=True):
+                      allow_detour=True,detour_reference_yaw=None,allow_look=True,corridor_forward=False,attempted_backs=()):
     visibility = visible_surfaces if observed_surfaces is None else visible_surface_patches
     reachability = grid.reachable(robot[:2],clearance)
     r,c = grid.index(*robot[:2])
@@ -1025,10 +1032,46 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
             if goal is not None:
                 diagnostic['approach_target'] = record.get('id')
                 return goal,diagnostic
+    if corridor_forward and simple_remaining is not None and simple_remaining >= 40.:
+        # A turn changes camera yaw but does not reverse the direction of travel.
+        past = next((np.array(p[:2]) for p in reversed(transit_views)
+                     if np.linalg.norm(np.asarray(robot[:2])-p[:2]) >= .8), None)
+        travel_yaw = robot[2] if past is None else math.atan2(robot[1]-past[1], robot[0]-past[0])
+        boxes = []
+        if allow_look:
+            surface_samples(grid, boxes)
+        if boxes and past is not None and grid.inside(r,c) and reachability[0][r,c]:
+            back = passed_box_face(grid, robot, travel_yaw, transit_views, observed_surfaces,
+                                   attempted_backs, max_range, boxes)
+            if back is not None:
+                center, face = back
+                bearing = math.atan2(face[1]-robot[1], face[0]-robot[0])
+                diagnostic.update(selection_policy='passed_box_look', box_center=center.tolist(),
+                                  goal_surfaces=[face.tolist()])
+                return (*robot[:2], bearing, 'look'), diagnostic
+        goal = corridor_waypoint(grid, (*robot[:2], travel_yaw), reachability, visited, blocked, frontier_block_radius)
+        if goal is not None:
+            # Long steps can carry a just-passed object completely out of view.
+            # Stop at a useful downstream position; recheck actual evidence there.
+            length = np.linalg.norm(np.array(goal[:2])-robot[:2])
+            direction = np.array([math.cos(goal[2]), math.sin(goal[2])])
+            for along in np.arange(1.2,length,.4) if boxes else ():
+                position = np.array(robot[:2]) + along*direction
+                if any(np.linalg.norm(position-p) <= frontier_block_radius for p in blocked):
+                    continue
+                back = passed_box_face(grid, (*position,goal[2]), goal[2],
+                                       [*transit_views[-11:],robot], observed_surfaces,
+                                       attempted_backs, max_range, boxes)
+                if back is not None:
+                    goal = (*position, goal[2], 'corridor')
+                    diagnostic['downstream_view_of'] = back[0].tolist()
+                    break
+            diagnostic['selection_policy'] = 'corridor_forward'
+            return goal, diagnostic
     if simple_remaining is not None:
         goal,diagnostic = plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
             reachability,standoff,max_range,transit_views,observed_surfaces,
-            mapping_weight,gain_cap,simple_remaining,diagnostic,frontier_block_radius,allow_look)
+            mapping_weight,gain_cap,simple_remaining,diagnostic,frontier_block_radius,allow_look,attempted_backs)
         if goal is None and allow_detour and detour_costmap is not None and simple_remaining >= 20.:
             reference_yaw = robot[2] if detour_reference_yaw is None else detour_reference_yaw
             goal = detour_waypoint(grid,detour_costmap,robot,clearance,visited,blocked,
@@ -1350,13 +1393,109 @@ class TargetRegistry:
         return sorted(unique,key=lambda r:r['id'])
 
 
+def passed_box_face(grid, robot, yaw, transit_views, observations, attempted, max_range, boxes):
+    """Select one visible downstream face of a compact object crossed on this pass."""
+    forward = np.array([math.cos(yaw), math.sin(yaw)])
+    position = np.asarray(robot[:2])
+    trail = np.array([p[:2] for p in transit_views[-12:]])
+    best = None
+    best_distance = max_range
+    for box in boxes:
+        faces = np.array([[*point, *normal] for point, normal in box])
+        center = faces[:, :2].mean(axis=0)
+        if any(np.linalg.norm(center - previous[:2]) < .65 for previous in attempted):
+            continue
+        delta = center - position
+        if delta @ forward >= -.3 or np.linalg.norm(delta) > max_range + 1.:
+            continue
+        # There must be a recent camera position on the upstream side of this object.
+        if not np.any(((trail - center) @ forward < -.3) &
+                      (np.linalg.norm(trail - center, axis=1) < max_range)):
+            continue
+        faces = faces[faces[:, 2:] @ forward > .65]
+        if observations is not None:
+            faces = faces[~observed_surface_mask(faces, observations)]
+        for face in faces:
+            if surface_weights(grid, face[None,:], 2., oriented=True)[0] <= 1.:
+                continue
+            offset = face[:2] - position
+            bearing = math.atan2(offset[1], offset[0])
+            distance = np.linalg.norm(offset)
+            if distance < best_distance and visible_surface_patches(
+                    grid, face[None,:], (*position, bearing), max_range)[0]:
+                best, best_distance = (center, face), distance
+    return best
+
+
+def corridor_waypoint(grid, robot, reachability, visited, blocked, blocked_radius):
+    """Follow local wall axes as far as the mapped, navigable strip permits."""
+    import cv2
+    origin = np.asarray(robot[:2])
+    safe, distances = reachability
+    step = grid.resolution / 2
+    row, col = grid.index(*origin)
+    radius = math.ceil(4. / grid.resolution)
+    local = grid.cells[max(0,row-radius):row+radius+1, max(0,col-radius):col+radius+1]
+    if not local.size:
+        return None
+    lines = cv2.HoughLinesP((local >= 65).astype(np.uint8), 1, math.pi/180,
+                            threshold=max(5,round(1./grid.resolution)),
+                            minLineLength=1.5/grid.resolution, maxLineGap=.2/grid.resolution)
+    if lines is None:
+        return None
+    headings = []
+    for x1,y1,x2,y2 in lines[:,0]:
+        yaw = math.atan2(y2-y1,x2-x1) + grid.origin[2]
+        yaw = robot[2] + .5*math.atan2(math.sin(2*(yaw-robot[2])), math.cos(2*(yaw-robot[2])))
+        if all(abs(yaw-other) > math.radians(5) for other in headings):
+            headings.append(yaw)
+    for yaw in sorted(headings, key=lambda angle: abs(angle-robot[2])):
+        forward = np.array([math.cos(yaw), math.sin(yaw)])
+        lateral = np.array([-forward[1], forward[0]])
+        clear = 0.
+        for distance in np.arange(step, 3.5 + .001, step):
+            cell = grid.index(*(origin + distance*forward))
+            if not grid.inside(*cell) or not safe[cell] or not np.isfinite(distances[cell]):
+                break
+            clear = distance
+        if clear < 1.2:
+            continue
+        end = origin + clear*forward
+        if any(np.linalg.norm(end-point) < .8 for point in visited):
+            continue
+        if any(np.linalg.norm(end-point) <= blocked_radius for point in blocked):
+            continue
+        widths = []
+        for along in np.linspace(0, clear, 7):
+            sides = []
+            for sign in (-1, 1):
+                for distance in np.arange(step, 4. + step, step):
+                    cell = grid.index(*(origin + along*forward + sign*distance*lateral))
+                    if not grid.inside(*cell) or not 0 <= grid.cells[cell] <= 25:
+                        if grid.inside(*cell) and grid.cells[cell] >= 65:
+                            sides.append(distance)
+                        break
+            if len(sides) == 2 and sum(sides) <= 4.:
+                widths.append(sides)
+        if len(widths) >= 4:
+            widths = np.asarray(widths)
+            # Doorways and small objects can interrupt either mapped wall.
+            consistent = np.max(np.abs(widths - np.median(widths, axis=0)), axis=1) <= .35
+            if np.count_nonzero(consistent) >= 4:
+                return float(end[0]), float(end[1]), float(yaw), 'corridor'
+    return None
+
+
 def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
                             reachability,standoff,max_range,transit_views,observed_surfaces,
-                            mapping_weight,gain_cap,remaining,diagnostic,frontier_block_radius=.65,allow_look=True):
+                            mapping_weight,gain_cap,remaining,diagnostic,frontier_block_radius=.65,allow_look=True,attempted_backs=()):
     """One global ranking; only actual camera evidence retires surface patches."""
     inspections,surfaces,covered,available=inspection_candidates(
         grid,robot[:2],clearance,inspected,blocked,reachability,standoff,max_range,
         paired_box_views=True,transit_views=transit_views,observed_surfaces=observed_surfaces)
+    attempted_faces = [attempt[2:] for attempt in attempted_backs]
+    if attempted_faces:
+        available &= ~observed_surface_mask(surfaces, attempted_faces)
     frontiers=frontier_candidates(grid,robot[:2],reachability,blocked,frontier_block_radius)
     occluders=ndimage.binary_dilation(grid.cells>=65)
     compact=surface_weights(grid,surfaces,3.,oriented=True)>1.

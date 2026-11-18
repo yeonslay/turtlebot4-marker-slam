@@ -42,13 +42,30 @@ def has_white_margin(image,polygon,min_edge=MARKER_MIN_EDGE_PX):
     return all(np.mean(strip > threshold) >= .8 for strip in strips)
 
 
+def read_marker_candidates(image, detect, retry_upscaled):
+    """Return decoded quads in original camera pixels for bearing and range checks."""
+    corners, ids, _ = detect(image)
+    def candidates(corners, ids):
+        if ids is None:
+            return []
+        return [(int(i), p) for i, p in zip(ids.flatten(), corners)
+                if has_white_margin(image, p, min_edge=8)]
+
+    found = candidates(corners, ids)
+    if retry_upscaled and not found:
+        enlarged = cv2.resize(image, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        corners, ids, _ = detect(enlarged)
+        found = candidates([p / 2 for p in corners], ids)
+    return found
+
+
 class Perception(Node):
     def __init__(self):
         super().__init__('perception')
         defaults = dict(rgb_topic='/oakd/rgb/preview/image_raw',
                         camera_info_topic='/oakd/rgb/preview/camera_info',
                         depth_topic='/oakd/stereo/image_raw', scan_topic='/scan',
-                        localization_mode='lidar', rgb_rectified=False,
+                        localization_mode='lidar', rgb_rectified=False, retry_upscaled=False,
                         depth_alignment_verified=False,
                         base_frame='base_link', map_frame='map',
                         sync_slop=.08, max_sensor_age=.5, max_sensor_future_offset=0.0, max_processing_hz=8.0,
@@ -128,16 +145,10 @@ class Perception(Node):
             if k[0,0] <= 0 or k[1,1] <= 0:
                 return
         image = self.bridge.imgmsg_to_cv2(rgb,'bgr8')
-        if self.detector is not None:
-            corners,ids,_ = self.detector.detectMarkers(image)
-        else:
-            corners,ids,_ = cv2.aruco.detectMarkers(image,self.dictionary)
-        rgb_candidates = [] if ids is None else [(int(i),p) for i,p in zip(ids.flatten(),corners)
-                                                 if has_white_margin(image,p,min_edge=8)]
-        if ids is not None:
-            accepted = [i for i,polygon in enumerate(corners) if has_white_margin(image,polygon)]
-            corners = [corners[i] for i in accepted]
-            ids = ids[accepted]
+        detect = (self.detector.detectMarkers if self.detector is not None
+                  else lambda frame: cv2.aruco.detectMarkers(frame, self.dictionary))
+        rgb_candidates = read_marker_candidates(image, detect, self.cfg.get('retry_upscaled', False))
+        metric_candidates = [(i, p) for i, p in rgb_candidates if has_white_margin(image, p)]
         sensor_to_base = self.lookup(self.cfg['base_frame'],rgb.header.frame_id,rgb.header.stamp)
         if sensor_to_base is None:
             return
@@ -181,42 +192,41 @@ class Perception(Node):
             points = transform(points,*laser_to_base)
         detections = []
         oversized = set()
-        if ids is not None:
-            for marker_id,polygon in zip(ids.flatten(),corners):
-                polygon = polygon.reshape(4,2).astype(float)
-                if depths is not None:
-                    scale = .001 if ranger.encoding == '16UC1' else 1.0
-                    p = depth_point(depths,polygon,k,scale,self.cfg['min_depth'],self.cfg['max_depth'])
-                    point = None if p is None else transform(p,*sensor_to_base)
-                    depth = None if p is None else float(p[2])
+        for marker_id,polygon in metric_candidates:
+            polygon = polygon.reshape(4,2).astype(float)
+            if depths is not None:
+                scale = .001 if ranger.encoding == '16UC1' else 1.0
+                p = depth_point(depths,polygon,k,scale,self.cfg['min_depth'],self.cfg['max_depth'])
+                point = None if p is None else transform(p,*sensor_to_base)
+                depth = None if p is None else float(p[2])
+            else:
+                center = np.mean(polygon,axis=0).reshape(1,1,2)
+                if self.cfg['rgb_rectified']:
+                    ray = np.linalg.solve(k,[*center.flatten(),1.0])
+                elif self.info.distortion_model in ('plumb_bob','rational_polynomial'):
+                    xy = cv2.undistortPoints(center,k,np.array(self.info.d)).flatten()
+                    ray = np.array([xy[0],xy[1],1.0])
+                elif self.info.distortion_model == 'equidistant':
+                    xy = cv2.fisheye.undistortPoints(center,k,np.array(self.info.d)).flatten()
+                    ray = np.array([xy[0],xy[1],1.0])
                 else:
-                    center = np.mean(polygon,axis=0).reshape(1,1,2)
-                    if self.cfg['rgb_rectified']:
-                        ray = np.linalg.solve(k,[*center.flatten(),1.0])
-                    elif self.info.distortion_model in ('plumb_bob','rational_polynomial'):
-                        xy = cv2.undistortPoints(center,k,np.array(self.info.d)).flatten()
-                        ray = np.array([xy[0],xy[1],1.0])
-                    elif self.info.distortion_model == 'equidistant':
-                        xy = cv2.fisheye.undistortPoints(center,k,np.array(self.info.d)).flatten()
-                        ray = np.array([xy[0],xy[1],1.0])
-                    else:
-                        continue
-                    along_axis = 1/np.linalg.norm(ray)
-                    ray = rotation(sensor_to_base[1]) @ ray
-                    point = lidar_intersection(sensor_to_base[0],ray,points)
-                    depth = (None if point is None else
-                             float(np.linalg.norm(np.asarray(point)-sensor_to_base[0])*along_axis))
-                if point is None or not np.all(np.isfinite(point)):
                     continue
-                # A dark box face on a light wall decodes as a marker from far away.
-                # Its range gives its real size, which no printed marker reaches.
-                size = marker_edge_metres(polygon,depth,k[0,0])
-                if 0 < self.cfg['max_marker_size'] < size:
-                    oversized.add(int(marker_id))
-                    continue
-                mapped = transform(point,*base_to_map)
-                detections.append(dict(id=int(marker_id),point=mapped.tolist(),size=size))
-        seen = [] if ids is None else [i for i in ids.flatten().tolist() if i not in oversized]
+                along_axis = 1/np.linalg.norm(ray)
+                ray = rotation(sensor_to_base[1]) @ ray
+                point = lidar_intersection(sensor_to_base[0],ray,points)
+                depth = (None if point is None else
+                         float(np.linalg.norm(np.asarray(point)-sensor_to_base[0])*along_axis))
+            if point is None or not np.all(np.isfinite(point)):
+                continue
+            # A dark box face on a light wall decodes as a marker from far away.
+            # Its range gives its real size, which no printed marker reaches.
+            size = marker_edge_metres(polygon,depth,k[0,0])
+            if 0 < self.cfg['max_marker_size'] < size:
+                oversized.add(int(marker_id))
+                continue
+            mapped = transform(point,*base_to_map)
+            detections.append(dict(id=int(marker_id),point=mapped.tolist(),size=size))
+        seen = [i for i, _ in metric_candidates if i not in oversized]
         bearings = [b for b in bearings if b['id'] not in oversized]
         payload = dict(stamp=stamp.nanoseconds/1e9,frame=self.cfg['map_frame'],
                        robot=base_to_map[0],ids=seen,

@@ -52,7 +52,7 @@ class Mission(Node):
                         camera_observation_range=2.2,
                         record_transit_views=False,rgb_candidate_approach=False,frontier_first=False,
                         grounded_surface_coverage=False,rgb_reacquire_view=False,rgb_keep_view=False,rgb_edge_step=False,
-                        complete_nearby_object=False,simple_exploration=False,
+                        complete_nearby_object=False,simple_exploration=False,corridor_forward=False,
                         face_revisit_scheduler=False,face_revisit_age=90.,face_revisit_quota=3,
                         face_revisit_cost_aware=False,face_revisit_bounded=False,
                         object_face_commitment=False,
@@ -155,6 +155,7 @@ class Mission(Node):
         self.visited,self.blocked = [],[]
         self.approach_views = []
         self.inspected = []
+        self.attempted_box_backs = []
         self.transit_views = []
         self.surface_observations = np.empty((0,4))
         self.face_revisit_state = None
@@ -387,7 +388,8 @@ class Mission(Node):
         if len(self.coverage_frames)<3:
             return
         seen = camera_surface_evidence(self.grid,[p for _,p in self.coverage_frames],
-                                       self.view_range()*(.8 if moving else 1.))
+                                       self.view_range()*(.8 if moving else 1.),
+                                       oblique_walls=moving and self.cfg.get('corridor_forward',False))
         new = seen[~observed_surface_mask(seen,self.surface_observations)]
         if len(new):
             self.surface_observations = np.concatenate((self.surface_observations,new))
@@ -974,6 +976,9 @@ class Mission(Node):
                         self.plan_diagnostic['rejection_reason']='latest_map_unreachable'
                         return
                 if goal is not None:
+                    if self.plan_diagnostic.get('selection_policy') == 'passed_box_look':
+                        self.attempted_box_backs.append((*self.plan_diagnostic['box_center'],
+                                                         *self.plan_diagnostic['goal_surfaces'][0]))
                     if goal[3] == 'detour':
                         self.detour_attempts += 1
                         self.detour_reference_yaw = self.plan_diagnostic['detour_reference_yaw']
@@ -1057,7 +1062,8 @@ class Mission(Node):
                                               self.cfg['duration']-self.mission_elapsed() if self.cfg.get('simple_exploration',False) else None,
                                               self.cfg.get('frontier_block_radius',.65),self.detour_costmap,
                                               self.cfg['detour_side'],allow_detour,self.detour_reference_yaw,
-                                              self.look_allowed())
+                                              self.look_allowed(),self.cfg.get('corridor_forward',False),
+                                              tuple(self.attempted_box_backs))
 
     def count_approach(self,goal):
         """Set a target aside after approach_attempt_limit visits in a row that never saw it.

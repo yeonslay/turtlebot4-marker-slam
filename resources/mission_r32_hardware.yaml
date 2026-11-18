@@ -15,6 +15,7 @@ perception:
     scan_topic: /scan
     localization_mode: lidar
     rgb_rectified: false
+    retry_upscaled: true
     depth_topic: /oakd/stereo/image_raw
     depth_alignment_verified: false
     max_processing_hz: 8.0
@@ -117,6 +118,7 @@ mission:
     face_revisit_quota: 6
     face_revisit_cost_aware: false
     face_revisit_bounded: false
+    corridor_forward: true
     simple_exploration: true
 recorder:
   ros__parameters:

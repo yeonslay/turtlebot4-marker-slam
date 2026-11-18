@@ -72,9 +72,14 @@ function renderControl(control, status, statusStale) {
   byId("robot-start").disabled = !controlToken || Boolean(busy) || statusStale
     || status.state !== "READY" || Boolean(status.readiness);
   byId("robot-stop").disabled = !controlToken || Boolean(busy) || !status.state || status.state === "FINISHED";
+  const prepare = byId("robot-prepare");
+  prepare.hidden = !control.prepare_enabled;
+  prepare.disabled = !controlToken || Boolean(busy) || statusStale || !["READY", "FINISHED"].includes(status.state);
   const detail = byId("control-detail");
   if (busy) {
-    detail.textContent = busy === "start" ? "시작 요청 중" : "정지 요청 중";
+    detail.textContent = busy === "prepare" ? "준비 중 · 노트북 터미널 확인" : busy === "start" ? "시작 요청 중" : "정지 요청 중";
+  } else if (status.state === "READY" && !status.readiness) {
+    detail.textContent = "시작 가능";
   } else if (control.last) {
     detail.textContent = control.last.message;
   } else {
@@ -87,7 +92,7 @@ async function controlCommand(action) {
   pendingControl = action;
   byId("robot-start").disabled = true;
   byId("robot-stop").disabled = true;
-  byId("control-detail").textContent = action === "start" ? "시작 요청 중" : "정지 요청 중";
+  byId("control-detail").textContent = action === "prepare" ? "준비 중 · 노트북 터미널 확인" : action === "start" ? "시작 요청 중" : "정지 요청 중";
   try {
     const response = await fetch(`/api/control/${action}`, {
       method: "POST",
@@ -269,6 +274,7 @@ byId("map-fullscreen").addEventListener("click", () => {
 document.addEventListener("fullscreenchange", () => {
   byId("map-fullscreen").textContent = document.fullscreenElement ? "전체 화면 닫기" : "전체 화면";
 });
+byId("robot-prepare").addEventListener("click", () => controlCommand("prepare"));
 byId("robot-start").addEventListener("click", () => controlCommand("start"));
 byId("robot-stop").addEventListener("click", () => controlCommand("stop"));
 poll();

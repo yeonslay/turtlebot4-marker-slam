@@ -203,6 +203,7 @@ def fake_control(ready=True, success=True):
     future = SimpleNamespace(done=lambda: True,
                              result=lambda: SimpleNamespace(success=success, message='Started 600-second autonomous mission.'))
     client = SimpleNamespace(wait_for_service=lambda timeout_sec: ready, call_async=Mock(return_value=future))
+    control.prepare_script = None
     control.Trigger = SimpleNamespace(Request=lambda: 'request')
     control.names = {'start': '/osp/start', 'stop': '/osp/stop'}
     control.clients = {'start': client, 'stop': client}
@@ -257,3 +258,20 @@ def test_costmap_palette_draws_all_codes_and_clips_an_out_of_range_goal():
 def test_scan_view_draws_near_returns_only():
     image = render_scan([.3, 2., float('nan')], -.1, .1, .15, 12., (0., 0., 0.))
     assert image.shape == (640, 640, 3)
+
+
+def test_prepare_runs_local_terminal_only_while_idle(monkeypatch):
+    import time
+    control, client = fake_control()
+    control.prepare_script = 'prepare_wired.sh'
+    control.node = SimpleNamespace(lock=threading.Lock(), status={'state': 'NAVIGATE'},
+                                   timestamps={'mission_status': time.time()})
+    terminal = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr('robot_board.subprocess.run', terminal)
+    with pytest.raises(RuntimeError):
+        control.request('prepare')
+    terminal.assert_not_called()
+    control.node.status['state'] = 'READY'
+    assert control.request('prepare')['last']['success']
+    terminal.assert_called_once()
+    client.call_async.assert_not_called()

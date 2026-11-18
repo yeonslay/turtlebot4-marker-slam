@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import secrets
 import signal
+import subprocess
 import threading
 import time
 
@@ -50,7 +51,7 @@ def make_handler(monitor, control=None):
             self.send_bytes(status, json.dumps(value).encode(), 'application/json; charset=utf-8')
 
         def do_POST(self):
-            if self.path not in ('/api/control/start', '/api/control/stop'):
+            if self.path not in ('/api/control/start', '/api/control/stop', '/api/control/prepare'):
                 self.send_json(404, {'error': 'Unknown control action'})
                 return
             if control is None or not valid_request(self.headers, control.token):
@@ -92,7 +93,9 @@ class BoardControl:
     """Start/stop through the mission's Trigger services. The mission itself checks
     sensors, start pose and stillness before it accepts a start."""
 
-    def __init__(self, node, namespace):
+    def __init__(self, node, namespace, prepare_script=None):
+        self.node = node
+        self.prepare_script = prepare_script
         from std_srvs.srv import Trigger
         self.Trigger = Trigger
         self.names = {action: topic(namespace, 'osp/' + action) for action in ('start', 'stop')}
@@ -103,32 +106,50 @@ class BoardControl:
         self.last = None
 
     def request(self, action):
-        if action not in self.clients:
+        if action not in self.clients and not (action == 'prepare' and self.prepare_script):
             raise RuntimeError('Unknown control action')
         with self.lock:
             if self.busy:
                 raise RuntimeError('이전 요청을 처리하는 중입니다.')
             self.busy = action
         try:
-            client = self.clients[action]
-            if not client.wait_for_service(timeout_sec=2.):
-                raise RuntimeError(f'{self.names[action]} 서비스가 없습니다. mission.launch.py가 실행 중인지 확인하세요.')
-            future = client.call_async(self.Trigger.Request())
-            deadline = time.monotonic()+5.
-            while not future.done() and time.monotonic() < deadline:
-                time.sleep(.02)
-            if not future.done():
-                raise RuntimeError(f'{self.names[action]} 응답이 5초 안에 오지 않았습니다.')
-            response = future.result()
-            self.last = {'action': action, 'success': bool(response.success), 'message': response.message,
-                         'time': time.time()}
+            if action == 'prepare':
+                with self.node.lock:
+                    state = self.node.status.get('state')
+                    age = time.time() - self.node.timestamps.get('mission_status', 0)
+                if state not in ('READY', 'FINISHED') or not 0 <= age <= 5:
+                    raise RuntimeError('미션 대기 또는 종료 상태를 확인한 뒤 준비할 수 있습니다.')
+                try:
+                    result = subprocess.run(['gnome-terminal', '--wait', '--title=TurtleBot4 주행 준비',
+                                             '--', 'bash', self.prepare_script])
+                except OSError as exc:
+                    raise RuntimeError(f'준비 터미널을 열 수 없습니다: {exc}') from exc
+                self.last = dict(action=action, success=result.returncode == 0, time=time.time(),
+                                 message='동기화 완료 · 미션 서비스 재시작됨' if result.returncode == 0
+                                 else '준비 실패 · 터미널의 오류를 확인하세요.')
+            else:
+                self.call_service(action)
         finally:
             with self.lock:
                 self.busy = None
         return self.snapshot()
 
+    def call_service(self, action):
+        client = self.clients[action]
+        if not client.wait_for_service(timeout_sec=2.):
+            raise RuntimeError(f'{self.names[action]} 서비스가 없습니다. mission.launch.py가 실행 중인지 확인하세요.')
+        future = client.call_async(self.Trigger.Request())
+        deadline = time.monotonic()+5.
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(.02)
+        if not future.done():
+            raise RuntimeError(f'{self.names[action]} 응답이 5초 안에 오지 않았습니다.')
+        response = future.result()
+        self.last = {'action': action, 'success': bool(response.success), 'message': response.message,
+                     'time': time.time()}
+
     def snapshot(self):
-        return {'enabled': True, 'token': self.token, 'busy': self.busy, 'last': self.last}
+        return {'enabled': True, 'prepare_enabled': bool(self.prepare_script), 'token': self.token, 'busy': self.busy, 'last': self.last}
 
 
 def run(args):
@@ -367,7 +388,7 @@ def run(args):
 
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     monitor = Monitor()
-    control = BoardControl(monitor, args.namespace) if args.enable_control else None
+    control = BoardControl(monitor, args.namespace, args.prepare_script) if args.enable_control else None
     worker = threading.Thread(target=rclpy.spin, args=(monitor,), daemon=True)
     worker.start()
     server = ThreadingHTTPServer((args.host, args.port), make_handler(monitor, control))
@@ -398,7 +419,11 @@ def main():
     parser.add_argument('--sim', action='store_true', help='Use the simulator /clock for TF freshness')
     parser.add_argument('--enable-control', action='store_true',
                         help='Show start/stop buttons that call /osp/start and /osp/stop')
+    parser.add_argument('--prepare-script', type=Path, help='Local hardware preparation script')
     args = parser.parse_args()
+    if args.prepare_script and (not args.enable_control or args.sim or args.host != '127.0.0.1'
+                                or not args.prepare_script.is_file()):
+        parser.error('--prepare-script requires a local file and loopback hardware control')
     if args.domain is not None:
         if not 0 <= args.domain <= 232:
             parser.error('Domain must be 0..232')

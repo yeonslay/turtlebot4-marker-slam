@@ -1412,3 +1412,84 @@ def test_marker_edge_metres_separates_a_box_face_from_a_printed_marker():
     assert marker_edge_metres(square(21.1),1.8,190.)==pytest.approx(.2,abs=2e-3)
     oblique=np.array([[0,0],[9,1],[9,20],[0,21.1]],dtype=float)
     assert .18<marker_edge_metres(oblique,1.8,190.)<=.2
+
+
+@pytest.mark.parametrize('obstruction', ['none', 'chair', 'doorway', 'unknown', 'costmap', 'visited'])
+def test_corridor_forward_only_on_clear_unvisited_strip(obstruction):
+    from core import corridor_waypoint
+    cells = np.zeros((80, 160), dtype=int)
+    cells[20, :] = cells[60, :] = 100
+    robot = np.array([1.025, 2.025, 0.])
+    if obstruction == 'chair':
+        cells[38:43, 50:54] = 100
+    if obstruction == 'doorway':
+        cells[60, 40:75] = 0
+    if obstruction == 'unknown':
+        cells[20, :] = -1
+    grid = Grid(cells, .05, (0., 0., 0.))
+    reach = grid.reachable(robot[:2], .3)
+    if obstruction == 'costmap':
+        reach[0][:, 55] = False
+    visited = [np.array([4.525, 2.025])] if obstruction == 'visited' else []
+    goal = corridor_waypoint(grid, robot, reach, visited, [], .65)
+    if obstruction in ('none', 'doorway'):
+        assert goal[3] == 'corridor' and np.allclose(goal[:3], [4.525, 2.025, 0.])
+    elif obstruction in ('chair', 'costmap'):
+        assert goal[3] == 'corridor' and 1.2 <= goal[0]-robot[0]+1e-6 < 2.
+        assert reach[0][grid.index(*goal[:2])]
+        assert goal[0] < (2.25 if obstruction == 'chair' else 2.75)
+    else:
+        assert goal is None
+
+
+def test_hardware_corridor_yields_to_marker_goal():
+    cells = np.zeros((80, 160), dtype=int)
+    cells[20, :] = cells[60, :] = 100
+    grid = Grid(cells, .05, (0., 0., 0.))
+    robot = np.array([1.025, 2.025, 0.])
+    settings = dict(simple_remaining=600., corridor_forward=True)
+    forward, _ = plan_mission_goal(grid, robot, .3, [], [], [], **settings)
+    assert forward[3] == 'corridor'
+    marker = dict(id=7, x=2., y=3.025, confirmed=False, approached=False,
+                  seen_from=robot[:2])
+    goal, diag = plan_mission_goal(grid, robot, .3, [marker], [], [], **settings)
+    assert goal[3] == 'approach' and diag['approach_target'] == 7
+
+def test_passed_box_look_once_then_resume_after_turn():
+    cells = np.zeros((100,180), dtype=int)
+    cells[10,:] = cells[80,:] = 100
+    cells[46:59,57:70] = 100
+    grid = Grid(cells,.05,(0.,0.,0.))
+    robot = np.array([4.8,2.0,0.])
+    transit = [(2.2,2.,0.), (3.2,2.,0.), (4.1,2.,0.)]
+    settings = dict(simple_remaining=600., corridor_forward=True, transit_views=transit,
+                    observed_surfaces=np.empty((0,4)),max_range=2.4)
+    def plan(pose, **extra):
+        return plan_mission_goal(grid,pose,.3,[],[],[],**(settings | extra))
+    goal,diag = plan(robot)
+    assert goal[3]=='look' and diag['selection_policy']=='passed_box_look'
+    face = diag['goal_surfaces'][0]
+    assert face[2] > .65
+    attempt = (*diag['box_center'], *face)
+    after_turn = np.array([*robot[:2],goal[2]])
+    for kwargs in [dict(attempted_backs=[attempt]), dict(observed_surfaces=np.array([face])),
+                   dict(allow_look=False)]:
+        following,_ = plan(after_turn, **kwargs)
+        assert following[3]=='corridor' and following[0]>robot[0]
+    assert plan(robot,transit_views=[(4.0,2.,0.)])[1]['selection_policy']!='passed_box_look'
+
+
+def test_corridor_stages_for_downstream_box_view_before_out_of_range():
+    cells = np.zeros((100,180),dtype=int)
+    cells[10,:] = cells[80,:] = 100
+    cells[46:59,57:70] = 100
+    grid = Grid(cells,.05,(0.,0.,0.))
+    robot = np.array([2.1,2.,0.])
+    goal, diag = plan_mission_goal(grid,robot,.3,[],[],[],simple_remaining=600.,
+                                  corridor_forward=True,max_range=2.4)
+    assert goal[3]=='corridor' and 'downstream_view_of' in diag
+    assert 3.5 < goal[0] < robot[0]+3.5
+    view, diag = plan_mission_goal(grid,np.array(goal[:3]),.3,[],[],[],
+                                  simple_remaining=600.,corridor_forward=True,
+                                  max_range=2.4,transit_views=[robot])
+    assert view[3]=='look' and diag['selection_policy']=='passed_box_look'
