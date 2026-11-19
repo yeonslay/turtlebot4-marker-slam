@@ -1,4 +1,4 @@
-"""Procedural Gazebo materials and non-colliding decoration from the demo references.
+"""Procedural Gazebo materials, colliding furniture and decorative room surfaces.
 
 The floor is painted, not a raised race course. Photo/plan pixels are only tracing
 coordinates here; this module never reads or modifies the reference photographs.
@@ -17,22 +17,144 @@ def table_layout(scene):
     cfg = scene['furniture']
     xmin,xmax,ymin,ymax = cfg['wood_bounds']
     pitch,width,margin = cfg['seat_pitch'],cfg['table_width'],cfg['edge_margin']
+    column_scale = float(cfg.get('column_spacing_scale',1.))
+    row_scale = float(cfg.get('row_spacing_scale',1.))
+    if column_scale <= 0 or row_scale <= 0:
+        raise ValueError('Furniture spacing scales must be positive')
+    anchor_x = float(cfg.get('column_spacing_anchor',(xmin+xmax)/2))
+    anchor_y = float(cfg.get('row_spacing_anchor',(ymin+ymax)/2))
     edge_offset = width/2+.53  # Preserve the approved table centres.
     positions = np.linspace(xmin+margin+edge_offset,xmax-margin-edge_offset,5)
+    positions = anchor_x+(positions-anchor_x)*column_scale
     tables = []
     for row,y in [('north',ymax-margin-3*pitch/2),('south',ymin+margin+3*pitch/2)]:
+        y = anchor_y+(y-anchor_y)*row_scale
         for i,x in enumerate(positions):
             tables.append(dict(name=f'table_{row}_{i+1}',row=row,x=float(x),y=y,
                                sx=3*pitch,sy=width,yaw=math.pi/2,seats=3))
     seats = [3,5,3,5]
     gap = xmax-xmin-2*margin-sum(seats)*pitch
-    left = xmin+margin
+    left = xmin+margin+(gap-gap*column_scale)/2+(anchor_x-(xmin+xmax)/2)*(1-column_scale)
+    middle_y = anchor_y+((ymin+ymax)/2-anchor_y)*row_scale
     for i,count in enumerate(seats):
         length = count*pitch
         tables.append(dict(name=f'table_middle_{i+1}',row='middle',x=left+length/2,
-                           y=(ymin+ymax)/2,sx=length,sy=width,yaw=0.,seats=count))
-        left += length+(gap if i==1 else 0.)
+                           y=middle_y,sx=length,sy=width,yaw=0.,seats=count))
+        left += length+(gap*column_scale if i==1 else 0.)
     return tables
+
+
+def chair_layout(scene):
+    """Optional seated or pulled-out chairs; all dimensions are estimates in metres."""
+    cfg = scene['furniture'].get('chairs', {})
+    tables = {t['name']: t for t in table_layout(scene)}
+    chairs = []
+    jitter = cfg.get('jitter', {})
+    pullout_min,pullout_max = jitter.get('pullout_range',[0.,0.])
+    lateral_max,yaw_max = jitter.get('lateral_max',0.),jitter.get('yaw_max',0.)
+    if not 0 <= pullout_min <= pullout_max or lateral_max < 0 or not 0 <= yaw_max < math.pi/2:
+        raise ValueError('Chair jitter must have nonnegative offsets and an ordered pullout range')
+    rng = np.random.default_rng(jitter.get('seed',0))
+    bands = jitter.get('pullout_bands',[])
+    if any(not 0 <= low <= high for low,high in bands):
+        raise ValueError('Chair pullout bands must have nonnegative ordered ranges')
+    phases = {}
+    placements = cfg.get('placements', [])
+    if cfg.get('all_long_sides'):
+        overrides = {(p['table'], p['seat'], p.get('side', 1)): p for p in placements}
+        placements = [dict(table=name, seat=seat, side=side,
+                           **{k:v for k,v in overrides.get((name,seat,side),{}).items()
+                              if k not in ('table','seat','side')})
+                      for name,table in tables.items() for side in (-1,1) for seat in range(table['seats'])]
+    for i, placement in enumerate(placements):
+        table = tables[placement['table']]
+        seat = placement['seat']
+        side = placement.get('side', 1)
+        if not isinstance(seat, int) or not 0 <= seat < table['seats'] or side not in (-1, 1):
+            raise ValueError('Chair seat must index the table capacity and side must be -1 or 1')
+        width, depth = cfg.get('width', .44), cfg.get('depth', .44)
+        if bands:
+            key=(placement['table'],side)
+            if key not in phases:
+                phases[key]=int(rng.integers(len(bands)))
+            low,high=bands[(seat+phases[key])%len(bands)]
+        else:
+            low,high=pullout_min,pullout_max
+        extra_pullout = float(rng.uniform(low,high))
+        extra_lateral = float(rng.uniform(-lateral_max,lateral_max))
+        extra_yaw = float(rng.uniform(-yaw_max,yaw_max))
+        gap = cfg.get('table_gap', .08)-cfg.get('tuck_under',0.) + placement.get('pullout', 0.)+extra_pullout
+        if min(width, depth) <= 0 or gap < -depth+.04:
+            raise ValueError('Chair dimensions must be positive and backrest outside table edge')
+        angle = table['yaw']
+        x = ((seat-(table['seats']-1)/2)*scene['furniture']['seat_pitch']
+             +placement.get('lateral_offset',0.)+extra_lateral)
+        if jitter.get('respect_table_legs',False):
+            relative_yaw = placement.get('yaw_offset',0.)+extra_yaw
+            seat_extent = (width*abs(math.cos(relative_yaw))+depth*abs(math.sin(relative_yaw)))/2
+            base_extent = (cfg.get('base_width',width)*abs(math.cos(relative_yaw))
+                           +cfg.get('base_depth',depth)*abs(math.sin(relative_yaw)))/2
+            limit = (table['sx']/2-scene['furniture'].get('table_leg_end_inset',.09)
+                     -.055/2-max(seat_extent,base_extent)-.005)
+            if limit < 0:
+                raise ValueError('Chair does not fit between the table end legs')
+            original_x=x
+            x = float(np.clip(x,-limit,limit))
+            packing_adjustment=x-original_x
+        else:
+            packing_adjustment=0.
+        y = side*(table['sy']/2+depth/2+gap)
+        chairs.append(dict(name=f'chair_{i+1:02d}', table=table['name'],
+            x=table['x']+math.cos(angle)*x-math.sin(angle)*y,
+            y=table['y']+math.sin(angle)*x+math.cos(angle)*y,
+            yaw=angle+(math.pi if side == -1 else 0.)+placement.get('yaw_offset', 0.)+extra_yaw,
+            sx=width, sy=depth,extra_pullout=extra_pullout,
+            lateral_jitter=extra_lateral,yaw_jitter=extra_yaw,
+            packing_adjustment=packing_adjustment))
+    return chairs
+
+
+def chair_parts(scene):
+    cfg = scene['furniture'].get('chairs', {})
+    parts = []
+    for chair in chair_layout(scene):
+        width, depth, angle = chair['sx'], chair['sy'], chair['yaw']
+        local = [('seat', 0., 0., .455, width, depth, .04, '.19 .25 .30 1'),
+                 ('back', 0., depth/2-.02, .675, width, .04, .40, '.19 .25 .30 1')]
+        if cfg.get('frame') not in ('splayed_casters','crossed_casters'):
+            for i, x in enumerate((-width/2+.04, width/2-.04)):
+                for j, y in enumerate((-depth/2+.04, depth/2-.04)):
+                    local.append((f'leg_{i}_{j}', x, y, .2175, .04, .04, .435, '.12 .13 .14 1'))
+        for name, x, y, z, sx, sy, height, color in local:
+            parts.append(dict(name=chair['name']+'_'+name,
+                x=chair['x']+math.cos(angle)*x-math.sin(angle)*y,
+                y=chair['y']+math.sin(angle)*x+math.cos(angle)*y,
+                z=z, sx=sx, sy=sy, height=height, yaw=angle, color=color,
+                conservative_raster=True))
+        if cfg.get('frame') in ('splayed_casters','crossed_casters'):
+            # Training chairs have crossing side frames. Keep the lower and
+            # upper fore/aft endpoints opposite for that optional geometry.
+            # Base span includes the wheels; dimensions remain estimated.
+            bx,by = cfg.get('base_width',.60)/2-.025,cfg.get('base_depth',.60)/2-.025
+            for i,sign_x in enumerate((-1,1)):
+                for j,sign_y in enumerate((-1,1)):
+                    bottom = np.array([sign_x*bx,sign_y*by,.06])
+                    fore = -sign_y if cfg.get('frame')=='crossed_casters' else sign_y
+                    top = np.array([sign_x*(width/2-.04),fore*(depth/2-.04),.435])
+                    delta = top-bottom
+                    centre = (top+bottom)/2
+                    leg_angle = angle+math.atan2(delta[1],delta[0])
+                    pitch = math.atan2(np.linalg.norm(delta[:2]),delta[2])
+                    for name,point,sx,sy,height,yaw,tilt,color in (
+                        (f'leg_{i}_{j}',centre,.035,.035,float(np.linalg.norm(delta)),leg_angle,pitch,'.55 .56 .57 1'),
+                        (f'caster_{i}_{j}',np.array([*bottom[:2],.03]),.05,.05,.06,angle,0.,'.08 .09 .10 1')):
+                        x,y,z = point
+                        parts.append(dict(name=chair['name']+'_'+name,
+                            x=chair['x']+math.cos(angle)*x-math.sin(angle)*y,
+                            y=chair['y']+math.sin(angle)*x+math.cos(angle)*y,
+                            z=float(z),sx=sx,sy=sy,height=height,yaw=yaw,pitch=tilt,color=color,
+                            conservative_raster=True))
+    return parts
 
 
 def furniture_parts(scene):
@@ -42,26 +164,89 @@ def furniture_parts(scene):
         length,width,angle = table['sx'],table['sy'],table['yaw']
         basis = np.array([[math.cos(angle),-math.sin(angle)],[math.sin(angle),math.cos(angle)]])
         local = [('top',0.,0.,cfg['tabletop_height']-.025,length,width,.05,'.62 .43 .24 1')]
-        for i,x in enumerate((-length/2+.09,length/2-.09)):
+        inset = cfg.get('table_leg_end_inset',.09)
+        for i,x in enumerate((-length/2+inset,length/2-inset)):
             for j,y in enumerate((-width/2+.08,width/2-.08)):
                 local.append((f'leg_{i}_{j}',x,y,.35,.055,.055,.70,'.09 .10 .10 1'))
         for name,x,y,z,sx,sy,height,color in local:
             point = np.array([table['x'],table['y']])+basis@[x,y]
             parts.append(dict(name=table['name']+'_'+name,x=float(point[0]),y=float(point[1]),
                               z=z,sx=sx,sy=sy,height=height,yaw=angle,color=color))
-    return parts
+    return parts+chair_parts(scene)
 
 
-def furniture_xml(scene):
+def furniture_xml(scene,output=None):
     content = ['<model name="demo_furniture"><static>true</static><link name="furniture">']
-    for part in furniture_parts(scene):
-        pose = f"{part['x']} {part['y']} {part['z']} 0 0 {part['yaw']}"
+    parts = furniture_parts(scene)
+    merged = output is not None and scene['furniture'].get('merge_visuals',False)
+    for part in parts:
+        pose = f"{part['x']} {part['y']} {part['z']} 0 {part.get('pitch',0.)} {part['yaw']}"
         geometry = f"<geometry><box><size>{part['sx']} {part['sy']} {part['height']}</size></box></geometry>"
         content.append(f'<collision name="{part["name"]}"><pose>{pose}</pose>{geometry}</collision>')
-        content.append(f'<visual name="{part["name"]}_visual"><pose>{pose}</pose>{geometry}'
-                       f'<material><ambient>{part["color"]}</ambient><diffuse>{part["color"]}</diffuse></material></visual>')
+        if not merged:
+            content.append(f'<visual name="{part["name"]}_visual"><pose>{pose}</pose>{geometry}'
+                           f'<material><ambient>{part["color"]}</ambient><diffuse>{part["color"]}</diffuse></material></visual>')
+    if merged:
+        # Gazebo's SDF material can override embedded Collada materials. Use
+        # one batch per colour and set its material explicitly for RGB sensors.
+        for i,color in enumerate(dict.fromkeys(p['color'] for p in parts)):
+            mesh = Path(output)/f'furniture_{i}.dae'
+            furniture_mesh([p for p in parts if p['color']==color],mesh)
+            content.append(f'<visual name="furniture_mesh_{i}"><geometry><mesh><uri>{mesh.resolve().as_uri()}</uri>'
+                           f'</mesh></geometry><material><ambient>{color}</ambient><diffuse>{color}</diffuse>'
+                           '</material></visual>')
     content.append('</link></model>')
     return ''.join(content)
+
+
+def furniture_mesh(parts,path):
+    """Batch static furniture by material, retaining every collision primitive."""
+    from xml.sax.saxutils import escape
+    groups,normals = {},{}
+    corners = np.array([[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],
+                        [-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]])
+    faces = [(0,3,2,1),(4,5,6,7),(0,1,5,4),(3,7,6,2),(0,4,7,3),(1,2,6,5)]
+    for p in parts:
+        vertices = corners*np.array([p['sx'],p['sy'],p['height']])/2
+        a,b = p['yaw'],p.get('pitch',0.)
+        rz = np.array([[math.cos(a),-math.sin(a),0],[math.sin(a),math.cos(a),0],[0,0,1]])
+        ry = np.array([[math.cos(b),0,math.sin(b)],[0,1,0],[-math.sin(b),0,math.cos(b)]])
+        vertices = vertices@(rz@ry).T+[p['x'],p['y'],p['z']]
+        group = groups.setdefault(p['color'],[])
+        normal_group = normals.setdefault(p['color'],[])
+        for i,j,k,l in faces:
+            group.extend(vertices[q] for q in (i,j,k,i,k,l))
+            normal = np.cross(vertices[j]-vertices[i],vertices[k]-vertices[i])
+            normal /= np.linalg.norm(normal)
+            normal_group.extend([normal]*6)
+    effects,materials,geometries,instances = [],[],[],[]
+    for i,(color,vertices) in enumerate(groups.items()):
+        values = ' '.join(f'{n:.7g}' for v in vertices for n in v)
+        normal_values = ' '.join(f'{n:.7g}' for v in normals[color] for n in v)
+        count = len(vertices)
+        effects.append(f'<effect id="e{i}"><profile_COMMON><technique sid="common"><lambert>'
+                       f'<diffuse><color>{escape(color)}</color></diffuse></lambert></technique></profile_COMMON></effect>')
+        materials.append(f'<material id="m{i}" name="material_{i}"><instance_effect url="#e{i}"/></material>')
+        geometries.append(f'<geometry id="g{i}"><mesh><source id="p{i}">'
+            f'<float_array id="a{i}" count="{count*3}">{values}</float_array><technique_common>'
+            f'<accessor source="#a{i}" count="{count}" stride="3"><param name="X" type="float"/>'
+            '<param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common>'
+            f'</source><source id="normal{i}"><float_array id="na{i}" count="{count*3}">{normal_values}</float_array>'
+            f'<technique_common><accessor source="#na{i}" count="{count}" stride="3">'
+            '<param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>'
+            f'</accessor></technique_common></source><vertices id="v{i}"><input semantic="POSITION" source="#p{i}"/></vertices>'
+            f'<triangles material="mat{i}" count="{count//3}"><input semantic="VERTEX" source="#v{i}" offset="0"/>'
+            f'<input semantic="NORMAL" source="#normal{i}" offset="1"/>'
+            f'<p>{" ".join(f"{n} {n}" for n in range(count))}</p></triangles></mesh></geometry>')
+        instances.append(f'<node id="n{i}"><instance_geometry url="#g{i}"><bind_material><technique_common>'
+                         f'<instance_material symbol="mat{i}" target="#m{i}"/></technique_common>'
+                         '</bind_material></instance_geometry></node>')
+    Path(path).write_text('<?xml version="1.0"?><COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">'
+        '<asset><unit name="metre" meter="1"/><up_axis>Z_UP</up_axis></asset>'
+        '<library_effects>'+''.join(effects)+'</library_effects><library_materials>'+''.join(materials)+
+        '</library_materials><library_geometries>'+''.join(geometries)+'</library_geometries>'
+        '<library_visual_scenes><visual_scene id="Scene">'+''.join(instances)+
+        '</visual_scene></library_visual_scenes><scene><instance_visual_scene url="#Scene"/></scene></COLLADA>')
 
 
 def track_centerline():
@@ -134,8 +319,9 @@ def demo_visuals(scene,output):
     texture = Path(output)/'demo_floor.png'
     floor_texture(scene,texture)
     if scene.get('furniture'):
+        chairs = chair_layout(scene)
         (Path(output)/'demo_layout.json').write_text(json.dumps(dict(tables=table_layout(scene),
-            chair_count=0,
+            chairs=chairs,chair_count=len(chairs),
             short_end_chairs=False,dimensions='metres',assumptions=scene['reconstruction_notes']),indent=2))
     # Texture UVs of a plane cover the full footprint. Collision is the existing flat floor.
     content = [f'''<model name="demo_floor_finish"><static>true</static><link name="link">
@@ -172,5 +358,5 @@ def demo_visuals(scene,output):
         content.append(box(f'end_skirt_{sign}',f'{sign*(width/2-.057)} 0 .21 0 0 0',
                            f'.012 {length-.1} .42','.40 .30 .19 1',False))
     if scene.get('furniture'):
-        content.append(furniture_xml(scene))
+        content.append(furniture_xml(scene,output))
     return content

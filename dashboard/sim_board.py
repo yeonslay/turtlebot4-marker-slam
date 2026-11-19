@@ -72,6 +72,10 @@ def scene_geometry(scene):
     outline += [(east, south), (east, north), (west, north)]
     boxes = [dict(name=b.get('name', ''), x=b['x'], y=b['y'], sx=b['sx'], sy=b['sy'], yaw=b.get('yaw', 0.))
              for b in list(scene.get('partitions', []))+list(scene.get('obstacles', []))]
+    furniture = scene.get('furniture_layout', {})
+    for kind in ('tables', 'chairs'):
+        boxes.extend(dict(name=b['name'], x=b['x'], y=b['y'], sx=b['sx'], sy=b['sy'],
+                          yaw=b['yaw'], kind=kind) for b in furniture.get(kind, []))
     markers = [dict(id=t['id'], x=t['x'], y=t['y'], yaw=t.get('yaw', 0.), size=t.get('size'),
                     on=t.get('attached_to', '')) for t in scene.get('targets', []) if 'x' in t]
     low_y = min(p[1] for p in outline)

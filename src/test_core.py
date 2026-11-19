@@ -717,6 +717,103 @@ def test_demo_table_capacity_spacing_and_parts_stay_inside_wood_floor():
     assert all(grid.cells[grid.index(t['x'],t['y'])]==0 for t in tables)
 
 
+def test_optional_chairs_have_real_splayed_legs_casters_and_leave_seat_height_open(tmp_path):
+    from demo_room import chair_layout, chair_parts, furniture_xml
+    scene = load_scene(config_path='resources/demo_chairs.yaml')
+    chairs,parts = chair_layout(scene),chair_parts(scene)
+    assert len(chairs)==92 and len(parts)==920
+    assert len({p['name'] for p in parts})==920
+    from collections import Counter
+    counts = Counter(c['table'] for c in chairs)
+    assert counts['table_middle_2']==10 and counts['table_middle_4']==10
+    assert all(v==6 for k,v in counts.items() if k not in ('table_middle_2','table_middle_4'))
+    legs = [p for p in parts if '_leg_' in p['name']]
+    assert len(legs)==368 and all(p['pitch']>0 for p in legs)
+    casters = [p for p in parts if '_caster_' in p['name']]
+    assert len(casters)==368
+    xmin,_,ymin,_ = scene_bounds(scene)
+    grid = Grid(scene_grid(scene),.05,(xmin,ymin,0.))
+    assert all(grid.cells[grid.index(p['x'],p['y'])]==100 for p in legs+casters)
+    assert all(grid.cells[grid.index(c['x'],c['y'])]==0 for c in chairs)
+    import xml.etree.ElementTree as ET
+    model = ET.fromstring(furniture_xml(scene))
+    collisions = {c.attrib['name'] for c in model.findall('.//collision')}
+    assert all(p['name'] in collisions for p in parts)
+    merged = ET.fromstring(furniture_xml(scene,tmp_path))
+    assert {c.attrib['name'] for c in merged.findall('.//collision')}==collisions
+    assert len(merged.findall('.//visual'))==len({p['color'] for p in parts})+2
+    ns = {'c':'http://www.collada.org/2005/11/COLLADASchema'}
+    # Every box contributes twelve triangles, including inclined chair legs.
+    meshes = [ET.parse(p) for p in tmp_path.glob('furniture_*.dae')]
+    assert sum(int(t.attrib['count']) for mesh in meshes for t in mesh.findall('.//c:triangles',ns))==len(collisions)*12
+
+
+def test_chair_variant_keeps_reachable_hidden_targets_and_original_unchanged():
+    from demo_room import chair_layout
+    original = load_scene(config_path='resources/demo_boxes_walls.yaml')
+    assert chair_layout(original)==[]
+    scene = randomize_scene(load_scene(config_path='resources/demo_chairs.yaml'),6102)
+    xmin,_,ymin,_ = scene_bounds(scene)
+    grid = Grid(scene_grid(scene),.05,(xmin,ymin,0.))
+    start = scene['robot_start_expected']
+    assert all(target_hidden(scene,start,t,grid) for t in scene['targets'])
+    assert grid.cells[grid.index(start['x'],start['y'])]==0
+    _,distances = grid.reachable([start['x'],start['y']],.25)
+    assert np.isfinite(distances).sum()>10000
+    for target in scene['targets']:
+        point = [target['x']-math.cos(target['yaw']),target['y']-math.sin(target['yaw'])]
+        assert np.isfinite(distances[grid.index(*point)])
+
+
+def test_compact_furniture_preserves_capacity_and_touching_middle_pairs():
+    from demo_room import table_layout,chair_layout
+    scene = load_scene(config_path='resources/demo_chairs.yaml')
+    scene['furniture'].update(column_spacing_scale=.8,row_spacing_scale=.85,
+                              column_spacing_anchor=1.7375,row_spacing_anchor=-3.04)
+    tables = table_layout(scene)
+    south = [t for t in tables if t['row']=='south']
+    assert np.diff([t['x'] for t in south])==pytest.approx([2.6925*.8]*4)
+    assert south[3]['x']==pytest.approx(1.7375) and south[3]['y']==pytest.approx(-3.04)
+    middle = [t for t in tables if t['row']=='middle']
+    gaps = [b['x']-b['sx']/2-a['x']-a['sx']/2 for a,b in zip(middle,middle[1:])]
+    assert gaps==pytest.approx([0.,2.93*.8,0.])
+    assert len(chair_layout(scene))==92
+
+
+def test_chair_jitter_is_repeatable_and_preserves_tables_and_capacity():
+    from copy import deepcopy
+    from demo_room import chair_layout,table_layout
+    scene = load_scene(config_path='resources/demo_chairs.yaml')
+    tables = table_layout(scene)
+    scene['furniture']['table_leg_end_inset']=.04
+    scene['furniture']['chairs']['placements']=[]
+    scene['furniture']['chairs']['jitter']=dict(seed=6102,pullout_range=[.05,.15],
+        lateral_max=.035,yaw_max=.14,respect_table_legs=True)
+    before = deepcopy(scene)
+    first=chair_layout(scene)
+    assert first==chair_layout(scene) and len(first)==92
+    assert scene==before
+    assert table_layout(scene)==tables
+    assert all(.05<=c['extra_pullout']<=.15 for c in first)
+    assert all(abs(c['lateral_jitter'])<=.035+1e-9 for c in first)
+    assert all(abs(c['yaw_jitter'])<=.14 for c in first)
+    assert np.std([c['extra_pullout'] for c in first])>.02
+    scene['furniture']['chairs']['jitter']['seed']=6103
+    assert chair_layout(scene)!=first
+
+
+def test_nochair_control_matches_calibrated_tables_without_changing_legacy_scene():
+    from demo_room import table_layout,chair_layout,furniture_parts
+    chairs = load_scene(config_path='resources/demo_chairs.yaml')
+    control = load_scene(config_path='resources/demo_nochairs_control.yaml')
+    legacy = load_scene(config_path='resources/demo_boxes_walls.yaml')
+    assert table_layout(chairs)==table_layout(control)
+    assert chair_layout(control)==[] and len(chair_layout(chairs))==92
+    assert furniture_parts(control)==[p for p in furniture_parts(chairs) if p['name'].startswith('table_')]
+    assert chairs['obstacles']==control['obstacles']
+    assert table_layout(legacy)!=table_layout(control) and chair_layout(legacy)==[]
+
+
 def test_all_free_map_is_not_complete_when_obstacle_boundaries_are_missing():
     scene = load_scene('open_10x20')
     grid = Grid(np.zeros((400,200),dtype=int),.05,(-5.,-10.,0.))

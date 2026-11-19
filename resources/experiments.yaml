@@ -8176,3 +8176,23 @@ trials:
     mission:
       mission_time_source: ros
     navigation: {}
+  local_chairs_irregular_s6102:
+    simulation_config: resources/demo_chairs.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6102
+    wall_marker_count: 1
+    wall_timeout: 1900
+    record_video: true
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  local_nochairs_irregular_s6102:
+    simulation_config: resources/demo_nochairs_control.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6102
+    wall_marker_count: 1
+    wall_timeout: 1900
+    record_video: true
+    mission:
+      mission_time_source: ros
+    navigation: {}

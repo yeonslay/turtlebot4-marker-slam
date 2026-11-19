@@ -148,7 +148,8 @@ function drawRun(canvas, card, scene, options = {}) {
     for (const b of scene.boxes) {
       ctx.save();
       ctx.translate(v.X(b.x), v.Y(b.y)); ctx.rotate(-b.yaw);
-      ctx.fillStyle = css('--box'); ctx.globalAlpha = options.slam ? 0.45 : 1;
+      ctx.fillStyle = b.kind === 'chairs' ? '#426f9a' : b.kind === 'tables' ? '#ae9473' : css('--box');
+      ctx.globalAlpha = options.slam ? 0.45 : (b.kind === 'tables' ? 0.55 : 1);
       ctx.fillRect(-b.sx * v.s / 2, -b.sy * v.s / 2, b.sx * v.s, b.sy * v.s);
       ctx.restore();
     }

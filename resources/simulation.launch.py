@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import math
+import os
 import shutil
 import xml.etree.ElementTree as ET
 
@@ -24,11 +25,52 @@ def camera_description_overlay(description, output):
     if view is None:
         raise RuntimeError(f'Cannot set simulated OAK-D horizontal field of view in {oakd}')
     view.text = str(math.radians(66.0))
+    # Optional laptop profile changes sampling frequency only, preserving lens,
+    # resolution and collision geometry. Unset variables retain official rates.
+    rate = os.environ.get('TB4_SIM_CAMERA_RATE')
+    if rate is not None:
+        value = float(rate)
+        if not 0 < value <= 30:
+            raise ValueError('TB4_SIM_CAMERA_RATE must be in (0, 30]')
+        document.find(".//sensor[@name='rgbd_camera']/update_rate").text = str(value)
     document.write(oakd, encoding='utf-8', xml_declaration=True)
+    rate = os.environ.get('TB4_SIM_LIDAR_RATE')
+    if rate is not None:
+        value = float(rate)
+        if not 0 < value <= 62:
+            raise ValueError('TB4_SIM_LIDAR_RATE must be in (0, 62]')
+        lidar = package/'urdf/sensors/rplidar.urdf.xacro'
+        document = ET.parse(lidar)
+        sensor = next(e for e in document.iter() if 'update_rate' in e.attrib)
+        sensor.set('update_rate', str(value))
+        document.write(lidar, encoding='utf-8', xml_declaration=True)
     resource = prefix/'share/ament_index/resource_index/packages'/description.name
     resource.parent.mkdir(parents=True, exist_ok=True)
     resource.touch()
     return prefix
+
+
+def auxiliary_description_overlay(prefix):
+    """Optionally cap Create3 GPU ray sensors for an integrated-GPU laptop."""
+    rate = os.environ.get('TB4_SIM_AUX_RATE')
+    if rate is None:
+        # A previous laptop run may have left a generated overlay resource.
+        (prefix/'share/ament_index/resource_index/packages/irobot_create_description').unlink(missing_ok=True)
+        return
+    value = float(rate)
+    if not 0 < value <= 62:
+        raise ValueError('TB4_SIM_AUX_RATE must be in (0, 62]')
+    source = Path(get_package_share_directory('irobot_create_description'))
+    target = prefix/'share'/source.name
+    shutil.copytree(source,target,dirs_exist_ok=True)
+    ir = target/'urdf/sensors/ir_intensity.urdf.xacro'
+    ir.write_text(ir.read_text().replace('update_rate:=62.0',f'update_rate:={value}'))
+    cliff = target/'urdf/sensors/cliff_sensor.urdf.xacro'
+    doc = ET.parse(cliff)
+    next(e for e in doc.iter() if e.attrib.get('name')=='update_rate').set('value',str(value))
+    doc.write(cliff,encoding='utf-8',xml_declaration=True)
+    resource = prefix/'share/ament_index/resource_index/packages'/source.name
+    resource.touch()
 
 
 def generate_launch_description():
@@ -39,6 +81,7 @@ def generate_launch_description():
     scene = json.loads(world.with_name('scene.json').read_text())
     spawn = scene.get('robot_spawn',dict(x=0.,y=0.,yaw=0.))
     overlay = camera_description_overlay(description, world.parent)
+    auxiliary_description_overlay(overlay)
     return LaunchDescription([
         # The Jazzy controller already broadcasts wheel odom -> base_link.
         # Keep the legacy Gazebo ground-truth TF bridge out of the navigation TF tree.

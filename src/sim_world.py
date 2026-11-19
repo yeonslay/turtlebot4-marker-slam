@@ -57,7 +57,11 @@ def scene_grid(scene,resolution=.05):
     if scene.get('furniture'):
         from osp_project.demo_room import furniture_parts
         # Robot-height collision footprint: tabletops do not become solid columns.
-        bodies.extend(p for p in furniture_parts(scene) if p['z']-p['height']/2 < .40)
+        for part in furniture_parts(scene):
+            pitch = part.get('pitch',0.)
+            vertical = abs(part['height']*math.cos(pitch))+abs(part['sx']*math.sin(pitch))
+            if part['z']-vertical/2 < .40:
+                bodies.append(dict(part,sx=abs(part['height']*math.sin(pitch))+abs(part['sx']*math.cos(pitch))))
     for target in scene['targets']:
         if 'attached_to' in target or 'x' not in target:
             continue
@@ -67,7 +71,10 @@ def scene_grid(scene,resolution=.05):
     for body in bodies:
         c,s = math.cos(body['yaw']),math.sin(body['yaw'])
         dx,dy = x-body['x'],y-body['y']
-        occupied |= (np.abs(c*dx+s*dy) <= body['sx']/2) & (np.abs(-s*dx+c*dy) <= body['sy']/2)
+        # Thin chair legs must survive the offline 5 cm truth raster, including
+        # between cell centres. Gazebo collision geometry retains the exact size.
+        margin = resolution/2*(abs(c)+abs(s)) if body.get('conservative_raster') else 0.
+        occupied |= (np.abs(c*dx+s*dy) <= body['sx']/2+margin) & (np.abs(-s*dx+c*dy) <= body['sy']/2+margin)
     return occupied.astype(np.int16)*100
 
 
@@ -379,8 +386,10 @@ def main():
                                f"{body['sx']} {body['sy']} {body['height']}",
                                body.get('color',scene.get('partition_color',color) if category=='partitions' else color)))
     if scene.get('appearance')=='demo_room':
-        from osp_project.demo_room import demo_visuals
+        from osp_project.demo_room import demo_visuals, table_layout, chair_layout
         content.extend(demo_visuals(scene,output))
+        if scene.get('furniture'):
+            scene['furniture_layout'] = dict(tables=table_layout(scene),chairs=chair_layout(scene))
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_ARUCO_ORIGINAL)
     for target in scene['targets']:
         marker_id,x,y,yaw,size = [target[key] for key in ('id','x','y','yaw','size')]

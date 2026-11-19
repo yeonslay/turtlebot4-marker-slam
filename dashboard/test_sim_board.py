@@ -69,6 +69,14 @@ def test_finds_every_parallel_lane_and_skips_heavy_folders(tmp_path):
         'lane2/new/run/tuning_validation', 'lane3/new/run/tuning_validation'}
 
 
+def test_scene_includes_generated_chair_and_table_layout():
+    body = dict(name='chair_01',x=1.,y=2.,sx=.44,sy=.44,yaw=.2)
+    scene = dict(SCENE,furniture_layout=dict(chairs=[body],tables=[dict(body,name='table_01')]))
+    boxes = sim_board.scene_geometry(scene)['boxes']
+    assert {b['kind'] for b in boxes if 'kind' in b}=={'chairs','tables'}
+    assert next(b for b in boxes if b['name']=='chair_01')['yaw']==.2
+
+
 def test_reads_a_growing_trace_incrementally_including_a_half_written_line(tmp_path):
     trial = make_trial(tmp_path, 'lane1', 't', [sample(0., 0., -5., yaw=math.pi/2)])
     run = sim_board.Run(trial, tmp_path)

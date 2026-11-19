@@ -1,0 +1,147 @@
+scenario: demo_nochairs_control
+scenes:
+  demo_nochairs_control:
+    description: No-chair control with the same calibrated table layout as the irregular
+      chair scene
+    room_size:
+    - 20.15
+    - 11.35
+    south_recess:
+      x_min: -1.65
+      x_max: 5.75
+      depth: 0.6
+    appearance: demo_room
+    wall_height: 3.2
+    wall_color: .90 .89 .86 1
+    floor_color: .63 .62 .59 1
+    partition_color: .91 .90 .87 1
+    reconstruction_notes:
+    - Column centres and right-wall step traced approximately from the plan.
+    - Column width 0.62 and protrusion 0.65 are approximate; height is estimated.
+    - Track width 0.845 and white line width 0.015 follow the drawing annotations.
+    - Fourteen tables follow the supplied 5 / 4 / 5 row diagram.
+    - Middle row has two touching 3+5-seat-length pairs, separated by a central aisle.
+    - Seat pitch 0.60, table width 0.70 and tabletop height 0.75 are estimated.
+    - Seat counts define table dimensions only; no chairs are present.
+    - The wall and floor extend 0.60 m south between the middle and right columns.
+    - Glass appearance is visual only; windows retain solid wall collision and LiDAR
+      returns.
+    - Three markers are randomized on boxes, walls and accessible column faces.
+    - Calibrated table spacing and 0.04 m end-leg inset match demo_chairs.yaml; chairs
+      are absent.
+    randomization:
+      enabled: true
+      seed: 4101
+      wall_marker_count: 1
+      column_marker_probability: 0.35
+      spawn_clearance: 0.8
+      hidden_margin: 0.25
+    robot_spawn:
+      x: -8.4
+      y: -3.7
+      yaw: 1.5707963267948966
+    partitions:
+    - name: column_nw
+      x: -9.72
+      y: 5.35
+      sx: 0.62
+      sy: 0.65
+      height: 3.2
+      yaw: 0.0
+    - name: column_nc
+      x: -1.87
+      y: 5.35
+      sx: 0.55
+      sy: 0.65
+      height: 3.2
+      yaw: 0.0
+    - name: column_ne
+      x: 5.98
+      y: 5.35
+      sx: 0.55
+      sy: 0.65
+      height: 3.2
+      yaw: 0.0
+    - name: column_sw
+      x: -9.72
+      y: -5.95
+      sx: 0.62
+      sy: 0.65
+      height: 3.2
+      yaw: 0.0
+    - name: column_sc
+      x: -1.87
+      y: -5.95
+      sx: 0.55
+      sy: 0.65
+      height: 3.2
+      yaw: 0.0
+    - name: column_se
+      x: 5.98
+      y: -5.95
+      sx: 0.55
+      sy: 0.65
+      height: 3.2
+      yaw: 0.0
+    - name: east_wall_step
+      x: 9.875
+      y: 1.225
+      sx: 0.4
+      sy: 8.9
+      height: 3.2
+      yaw: 0.0
+    obstacles:
+    - name: aisle_box_w
+      x: -4.9
+      y: 0.65
+      sx: 0.65
+      sy: 0.6
+      height: 0.55
+      yaw: 0.0
+    - name: aisle_box_c
+      x: 0.0
+      y: 0.65
+      sx: 0.6
+      sy: 0.65
+      height: 0.6
+      yaw: 0.0
+    - name: aisle_box_s
+      x: 3.7
+      y: -1.55
+      sx: 0.65
+      sy: 0.6
+      height: 0.55
+      yaw: 0.0
+    - name: perimeter_box_e
+      x: 7.5
+      y: 2.0
+      sx: 0.6
+      sy: 0.65
+      height: 0.6
+      yaw: 0.0
+    furniture:
+      seat_pitch: 0.6
+      table_width: 0.7
+      tabletop_height: 0.75
+      wood_bounds:
+      - -7.52
+      - 5.61
+      - -4.24
+      - 3.44
+      edge_margin: 0.3
+      merge_visuals: true
+      column_spacing_scale: 0.95
+      row_spacing_scale: 1.0
+      column_spacing_anchor: 1.7375
+      row_spacing_anchor: -3.04
+      table_leg_end_inset: 0.04
+    targets:
+    - id: 7
+      size: 0.2
+      z: 0.32
+    - id: 15
+      size: 0.3
+      z: 0.32
+    - id: 32
+      size: 0.25
+      z: 0.32
