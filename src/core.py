@@ -1315,10 +1315,12 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
 @dataclass
 class Track:
     samples: deque = field(default_factory=lambda: deque(maxlen=20))
+    close_samples: deque = field(default_factory=lambda: deque(maxlen=20))
     last_stamp: float = -1.0
     confirmed: bool = False
     approached: bool = False
     observer: object = None
+    close_position: object = None
     alternatives: deque = field(default_factory=lambda: deque(maxlen=10))
 
 
@@ -1350,6 +1352,8 @@ class TargetRegistry:
                 track.samples.clear()
                 track.samples.extend(track.alternatives)
                 track.alternatives.clear()
+                track.close_samples.clear()
+                track.close_position = None
             elif stamp-track.last_stamp < self.window:
                 return False
             else:
@@ -1368,9 +1372,18 @@ class TargetRegistry:
         spread = np.linalg.norm(samples-center,axis=1)
         if len(samples) >= self.min_hits and np.quantile(spread,.8) <= self.max_spread:
             track.confirmed = True
-        # Only credit approach when marker is actually observed, not through a wall.
-        if track.confirmed and np.linalg.norm(point-np.asarray(robot)[:2]) <= 1.9:
-            track.approached = True
+        # Keep distant fixes available for navigation. Use repeatable close
+        # measurements for the verified approach and its saved position.
+        if np.linalg.norm(point-np.asarray(robot)[:2]) <= 1.9:
+            while track.close_samples and stamp-track.close_samples[0][0] > self.window:
+                track.close_samples.popleft()
+            track.close_samples.append((stamp,point))
+            if track.confirmed and len(track.close_samples) >= self.min_hits:
+                nearby = np.array([p for _,p in track.close_samples])
+                close_center = np.median(nearby,axis=0)
+                if np.quantile(np.linalg.norm(nearby-close_center,axis=1),.8) <= self.max_spread:
+                    track.close_position = close_center
+                    track.approached = True
         return True
 
     def records(self):
@@ -1378,7 +1391,9 @@ class TargetRegistry:
         for marker_id,track in sorted(self.tracks.items()):
             if not track.samples:
                 continue
-            center = np.median([p for _,p in track.samples],axis=0)
+            center = track.close_position
+            if center is None:
+                center = np.median([p for _,p in track.samples],axis=0)
             result.append(dict(id=marker_id,x=float(center[0]),y=float(center[1]),
                                confirmed=track.confirmed,approached=track.approached,
                                hits=len(track.samples),last_stamp=track.last_stamp,seen_from=track.observer))

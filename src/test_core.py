@@ -109,6 +109,20 @@ def test_registry_far_observation_not_approach_and_stale_not_confirmed():
     assert not registry.records()[0]['approached']
 
 
+def test_close_measurements_replace_distant_approach_estimate():
+    registry=TargetRegistry(min_hits=3)
+    for stamp in range(1,9):
+        registry.add(7,[4.3,0.],stamp,[0.,0.])
+    assert registry.records()[0]['confirmed'] and not registry.records()[0]['approached']
+    registry.add(7,[4.,0.],9.,[2.5,0.])
+    registry.add(7,[4.01,0.],10.,[2.5,0.])
+    assert not registry.records()[0]['approached']
+    registry.add(7,[3.99,0.],11.,[2.5,0.])
+    registry.add(7,[4.3,0.],12.,[0.,0.])
+    target=registry.records()[0]
+    assert target['approached'] and target['x']==pytest.approx(4.)
+
+
 def test_conflicting_ids_on_same_physical_marker_count_once():
     registry = TargetRegistry(min_hits=3)
     for stamp in range(1,21):

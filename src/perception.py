@@ -43,20 +43,25 @@ def has_white_margin(image,polygon,min_edge=MARKER_MIN_EDGE_PX):
 
 
 def read_marker_candidates(image, detect, retry_upscaled):
-    """Return decoded quads in original camera pixels for bearing and range checks."""
-    corners, ids, _ = detect(image)
-    def candidates(corners, ids):
+    """Return all decoded bearings and separately qualified position candidates."""
+    def decode(frame, scale):
+        corners, ids, _ = detect(frame)
         if ids is None:
             return []
-        return [(int(i), p) for i, p in zip(ids.flatten(), corners)
-                if has_white_margin(image, p, min_edge=8)]
+        return [(int(i), p / scale) for i, p in zip(ids.flatten(), corners)]
 
-    found = candidates(corners, ids)
-    if retry_upscaled and not found:
+    decoded = decode(image, 1)
+    bearings = dict(decoded)
+    # Preserve the position pipeline's original decision to retry at 2x.
+    qualified = [(i, p) for i, p in decoded if has_white_margin(image, p, min_edge=8)]
+    if retry_upscaled and not qualified:
         enlarged = cv2.resize(image, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-        corners, ids, _ = detect(enlarged)
-        found = candidates([p / 2 for p in corners], ids)
-    return found
+        decoded = decode(enlarged, 2)
+        for i, p in decoded:
+            bearings.setdefault(i, p)
+        qualified = [(i, p) for i, p in decoded if has_white_margin(image, p, min_edge=8)]
+        bearings.update(qualified)
+    return list(bearings.items()), [(i, p) for i, p in qualified if has_white_margin(image, p)]
 
 
 class Perception(Node):
@@ -147,8 +152,7 @@ class Perception(Node):
         image = self.bridge.imgmsg_to_cv2(rgb,'bgr8')
         detect = (self.detector.detectMarkers if self.detector is not None
                   else lambda frame: cv2.aruco.detectMarkers(frame, self.dictionary))
-        rgb_candidates = read_marker_candidates(image, detect, self.cfg.get('retry_upscaled', False))
-        metric_candidates = [(i, p) for i, p in rgb_candidates if has_white_margin(image, p)]
+        rgb_candidates, metric_candidates = read_marker_candidates(image, detect, self.cfg.get('retry_upscaled', False))
         sensor_to_base = self.lookup(self.cfg['base_frame'],rgb.header.frame_id,rgb.header.stamp)
         if sensor_to_base is None:
             return

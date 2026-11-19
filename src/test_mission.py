@@ -515,7 +515,9 @@ def test_three_approached_ids_still_continue_mapping_until_deadline(mission):
     node.tick()
     assert node.state == 'NAVIGATE'
     for marker,x in [(7,5.),(15,8.),(32,11.)]:
-        node.registry.add(marker,[x,5.],4.,[x-1,5.])
+        for stamp in (4.,5.,6.):
+            node.registry.add(marker,[x,5.],stamp,[x-1,5.])
+    assert all(target['approached'] for target in node.registry.records())
     node.tick()
     assert node.state == 'NAVIGATE' and node.reason == 'running'
 
@@ -530,6 +532,11 @@ def test_hardware_finishes_after_all_ids_are_confirmed_and_approached(mission):
     assert node.state=='NAVIGATE' and not node.events
     for marker,x in [(7,5.),(15,8.),(32,11.)]:
         node.registry.add(marker,[x,5.],4.,[x-1,5.])
+    node.tick()
+    assert node.state=='NAVIGATE' and not node.events
+    for marker,x in [(7,5.),(15,8.),(32,11.)]:
+        for stamp in (5.,6.):
+            node.registry.add(marker,[x,5.],stamp,[x-1,5.])
     node.tick()
     assert node.state=='FINISHING' and node.reason=='targets_complete'
     assert 'cancel' in node.events and 'zero' in node.events
@@ -592,42 +599,74 @@ def test_rgb_bearing_does_not_drive_into_unknown_or_use_stale_candidate(mission)
     assert not node.approach_rgb_candidate(clock.now+4.)
 
 
-def test_rgb_only_three_frames_cancel_exploration_without_inventing_position(mission):
+def test_first_rgb_bearing_starts_approach_without_inventing_position(mission):
     node,clock = mission
     node.cfg['rgb_candidate_approach']=True
     node.rgb_candidates={}
     node.rgb_active=None
     node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
-    payload=dict(frame='map',robot=[0.,0.,0.],robot_yaw=0.,ids=[],detections=[],bearings=[dict(id=7,yaw=.1)])
-    for stamp in (99.8,99.9):
-        payload['stamp']=stamp
-        node.on_observations(SimpleNamespace(data=json.dumps(payload)))
-        assert node.state=='NAVIGATE'
-    payload['stamp']=100.
+    payload=dict(frame='map',robot=[0.,0.,0.],robot_yaw=0.,ids=[],detections=[],
+                 bearings=[dict(id=7,yaw=.1)],stamp=100.)
     node.on_observations(SimpleNamespace(data=json.dumps(payload)))
     assert node.state=='CANCELING' and node.rgb_active==7
     assert 'cancel' in node.events and not node.registry.records()
+    node.action_done(False)
+    assert node.state=='OBSERVE' and node.observe_until==clock.now
 
 
-def test_first_decoded_id_stop_does_not_block_rgb_promotion_while_observing(mission):
+def test_first_metric_candidate_shares_the_rgb_retry_cooldown(mission):
     node,clock=mission
     node.cfg['rgb_candidate_approach']=True
     node.rgb_candidates={};node.rgb_active=None
     payload=dict(frame='map',robot=[0.,0.,0.],robot_yaw=0.,ids=[7],detections=[],
                  bearings=[dict(id=7,yaw=.4)],stamp=99.6)
     node.on_observations(SimpleNamespace(data=json.dumps(payload)))
-    assert node.state=='CANCELING' and 7 in node.candidate_cooldown
-    node.action_done(True)
-    assert node.state=='OBSERVE'
-    for stamp in (99.7,99.8):
-        payload['stamp']=stamp;node.on_observations(SimpleNamespace(data=json.dumps(payload)))
     assert node.rgb_active==7 and node.state=='OBSERVE'
     assert node.rgb_candidate_cooldown[7]==clock.now
     assert node.rgb_candidate_activations==1
     assert not node.registry.records()  # A bearing is not a measured map position.
-    node.rgb_active=None;node.state='NAVIGATE';payload['stamp']=99.9
+    node.rgb_active=None;node.state='NAVIGATE';payload.update(stamp=99.9,ids=[])
     node.on_observations(SimpleNamespace(data=json.dumps(payload)))
     assert node.rgb_active is None  # Retain the bounded RGB retry cooldown.
+
+
+def test_confirmed_marker_measurement_does_not_cancel_its_navigation(mission):
+    node,_=mission
+    node.cfg['rgb_candidate_approach']=True
+    node.rgb_candidates={};node.rgb_active=None
+    for stamp in (97.,98.,99.):
+        node.registry.add(7,[3.,0.],stamp,[0.,0.])
+    node.goal=(1.5,0.,0.,'approach')
+    node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    payload=dict(frame='map',robot=[0.,0.,0.],robot_yaw=0.,ids=[7],detections=[],
+                 bearings=[dict(id=7,yaw=0.)],stamp=100.)
+    node.on_observations(SimpleNamespace(data=json.dumps(payload)))
+    assert node.registry.records()[0]['confirmed'] and not node.registry.records()[0]['approached']
+    assert node.state=='NAVIGATE' and node.rgb_active is None and 'cancel' not in node.events
+
+
+@pytest.mark.parametrize('remaining,expected_resume',[(15.,True),(-1.,False)])
+def test_stale_rgb_restarts_on_fresh_same_id_with_original_budget(mission,remaining,expected_resume):
+    node,clock=mission
+    node.cfg['rgb_candidate_approach']=True
+    node.rgb_active,node.rgb_steps,node.rgb_until=15,4,clock.now+remaining
+    node.rgb_resumptions=0
+    node.rgb_candidates={15:dict(yaw=.1,time=96.,stamp=99.)}
+    node.rgb_candidate_cooldown={15:90.,32:90.}
+    node.end_rgb_approach('stale')
+    node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    payload=dict(frame='map',robot=[0.,0.,0.],robot_yaw=0.,ids=[],detections=[],stamp=100.,
+                 bearings=[dict(id=32,yaw=.2),dict(id=15,yaw=.1)])
+    node.on_observations(SimpleNamespace(data=json.dumps(payload)))
+    assert node.rgb_active==(15 if expected_resume else None)
+    assert node.rgb_resumptions==int(expected_resume)
+    assert node.rgb_steps==4 and node.rgb_until==clock.now+remaining
+    if expected_resume:
+        assert node.state=='CANCELING' and 'cancel' in node.events
+        node.action_done(False)
+        assert node.state=='OBSERVE' and node.observe_until==clock.now
+    else:
+        assert node.state=='NAVIGATE' and 'cancel' not in node.events
 
 
 def test_finished_frontier_is_cancelled_without_extra_wall_scan(mission):

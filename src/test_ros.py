@@ -25,7 +25,7 @@ from rclpy.time import Time
 from rclpy.clock import ClockType
 from rclpy.duration import Duration
 
-from osp_project.perception import Perception, has_white_margin
+from osp_project.perception import Perception, has_white_margin, read_marker_candidates
 from osp_project.mission import Mission
 from osp_project.origin import OriginAnchor
 from osp_project.depth_obstacles import project_depth
@@ -83,6 +83,16 @@ def test_marker_margin_preserves_unknown_ids_and_rejects_scene_edges(marker_id):
     image[:20] = 80
     assert not has_white_margin(image,polygon)
     assert not has_white_margin(np.full((110,110),120,dtype=np.uint8),polygon)
+
+
+def test_rgb_bearings_accept_small_and_unbordered_decodes_without_position_candidates():
+    image=np.full((96,96),120,dtype=np.uint8)
+    small=np.float32([[[5,5],[11,5],[11,11],[5,11]]])
+    no_margin=np.float32([[[20,20],[50,20],[50,50],[20,50]]])
+    detect=lambda frame:([small,no_margin],np.array([[7],[15]]),[])
+    bearings,positions=read_marker_candidates(image,detect,False)
+    assert [marker_id for marker_id,_ in bearings]==[7,15]
+    assert not positions
 
 
 def test_real_mission_and_origin_nodes_initialize_without_ros_name_collisions():

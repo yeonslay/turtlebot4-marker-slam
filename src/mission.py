@@ -169,6 +169,8 @@ class Mission(Node):
         self.last_coverage_stamp = -math.inf
         self.rgb_candidates = {}
         self.rgb_active = None
+        self.rgb_paused = None
+        self.rgb_resumptions = 0
         self.rgb_steps = 0
         self.rgb_until = 0.
         self.rgb_approaches = 0
@@ -293,35 +295,38 @@ class Mission(Node):
         if self.stable_since is not None and time.monotonic()-self.stable_since >= .5:
             for detection in data['detections']:
                 self.registry.add(detection['id'],detection['point'],data['stamp'],data['robot'])
-        completed = {r['id'] for r in self.registry.records() if r['confirmed'] and r['approached']}
+        confirmed = {r['id'] for r in self.registry.records() if r['confirmed']}
         if self.cfg.get('rgb_candidate_approach',False):
             now = time.monotonic()
             for bearing in data.get('bearings',[]):
                 marker_id,angle = bearing['id'],bearing['yaw']
-                if marker_id in completed or not math.isfinite(angle):
+                if marker_id in confirmed or not math.isfinite(angle):
                     continue
                 old = self.rgb_candidates.get(marker_id)
-                consistent = old and now-old['time']<1.0 and abs(math.atan2(
-                    math.sin(angle-old['yaw']),math.cos(angle-old['yaw'])))<.2
-                hits = old['hits']+1 if consistent and data['stamp']>old['stamp'] else 1
-                self.rgb_candidates[marker_id] = dict(yaw=angle,time=now,hits=hits,stamp=data['stamp'],
+                if old is not None and data['stamp']<=old.get('stamp',-math.inf):
+                    continue
+                self.rgb_candidates[marker_id] = dict(yaw=angle,time=now,stamp=data['stamp'],
                     view=(*data['robot'][:2],data.get('robot_yaw',angle)))
-                if (hits>=3 and self.rgb_active is None and self.state in ('NAVIGATE','SCAN','EXPLORE','OBSERVE')
-                        and now-self.rgb_candidate_cooldown.get(marker_id,-math.inf)>30):
-                    self.rgb_active,self.rgb_steps,self.rgb_until = marker_id,0,now+35
-                    self.rgb_reacquired = False
+                resuming = (getattr(self,'rgb_paused',None)==marker_id and self.rgb_steps<8
+                            and self.motion_time()<self.rgb_until)
+                if (self.rgb_active is None and self.state in ('NAVIGATE','SCAN','EXPLORE','OBSERVE')
+                        and (resuming or now-self.rgb_candidate_cooldown.get(marker_id,-math.inf)>30)):
+                    self.rgb_active,self.rgb_paused = marker_id,None
                     self.rgb_end_reason = None
-                    # A first-frame stop must not suppress promotion of the
-                    # following consistent RGB frames into an active approach.
-                    self.rgb_candidate_cooldown[marker_id] = now
+                    if resuming:
+                        self.rgb_resumptions += 1
+                    else:
+                        self.rgb_steps,self.rgb_until = 0,self.motion_time()+35.
+                        self.rgb_reacquired = False
+                        self.rgb_candidate_cooldown[marker_id] = now
                     self.rgb_candidate_activations = getattr(self,'rgb_candidate_activations',0)+1
                     self.cancel_next,self.state = 'OBSERVE','CANCELING'
                     if self.pending or self.goal_handle is not None:
                         self.cancel_action()
                     else:
-                        self.state,self.observe_until = 'OBSERVE',now+self.cfg['observation_dwell']
+                        self.state,self.observe_until = 'OBSERVE',now
                     break
-        novel = [i for i in data['ids'] if i not in completed and
+        novel = [i for i in data['ids'] if i not in confirmed and
                  time.monotonic()-self.candidate_cooldown.get(i,-math.inf) > 15]
         if self.cfg.get('grounded_surface_coverage',False):
             self.record_camera_coverage(data,age,novel)
@@ -414,19 +419,23 @@ class Mission(Node):
         limit = self.cfg.get('stationary_look_limit',0)
         return not limit or (self.odom_position is not None and self.stationary_looks < limit)
 
+    def end_rgb_approach(self,reason):
+        self.rgb_paused = self.rgb_active if reason in ('stale','stale_after_reacquire') else None
+        self.rgb_end_reason,self.rgb_active = reason,None
+
     def approach_rgb_candidate(self,now):
         """Take bounded Nav2 steps on known free space; a bearing is not a map point."""
         marker_id = self.rgb_active
         candidate = self.rgb_candidates.get(marker_id)
         confirmed = any(r['id']==marker_id and r['confirmed'] for r in self.registry.records())
         reason = ('confirmed' if confirmed else 'missing' if candidate is None else
-                  'budget' if now>self.rgb_until else 'step_limit' if self.rgb_steps>=4 else None)
+                  'budget' if self.motion_time()>self.rgb_until else 'step_limit' if self.rgb_steps>=8 else None)
         if reason:
-            self.rgb_end_reason,self.rgb_active = reason,None
+            self.end_rgb_approach(reason)
             return False
         pose = self.robot_pose()
         if pose is None:
-            self.rgb_end_reason,self.rgb_active = 'pose_unavailable',None
+            self.end_rgb_approach('pose_unavailable')
             return False
         if now-candidate['time']>3.0:
             # Return to the actual camera viewpoint once, never to an invented
@@ -443,7 +452,7 @@ class Mission(Node):
                     self.rgb_reacquisitions = getattr(self,'rgb_reacquisitions',0)+1
                     self.navigate((*view,'rgb_reacquire'))
                     return True
-            self.rgb_end_reason,self.rgb_active = 'stale_after_reacquire' if getattr(self,'rgb_reacquired',False) else 'stale',None
+            self.end_rgb_approach('stale_after_reacquire' if getattr(self,'rgb_reacquired',False) else 'stale')
             return False
         angle = candidate['yaw']
         error = math.atan2(math.sin(angle-pose[2]),math.cos(angle-pose[2]))
@@ -455,20 +464,22 @@ class Mission(Node):
             return True
         edge_step = keep_view and self.cfg.get('rgb_edge_step',False)
         if edge_step and abs(error)>=math.pi/2:
-            self.rgb_end_reason,self.rgb_active = 'bearing_behind_robot',None
+            self.end_rgb_approach('bearing_behind_robot')
             return False
         # A fresh decoded ID already proves visibility, including the image edge.
         # Do not lose it by forcing a centering spin before the first short step.
         if not edge_step and abs(error)>(.55 if keep_view else .18):
             if not self.look_allowed():
-                self.rgb_end_reason,self.rgb_active = 'stationary_look_limit',None
+                self.end_rgb_approach('stationary_look_limit')
                 return False
             heading = pose[2]+max(-.15,min(.15,error)) if keep_view else angle
             self.navigate((*pose[:2],heading,'look'))
             return True
         safe,distances = self.grid.reachable(pose[:2],self.cfg['clearance'])
         direction = np.array([math.cos(angle),math.sin(angle)])
-        for distance in (.4,.25):
+        # Keep the first single-frame step short. A refreshed bearing permits
+        # longer steps on the same collision-checked strip of known free space.
+        for distance in ((.4,.25) if self.rgb_steps==0 else (.65,.4,.25)):
             point = pose[:2]+distance*direction
             r,c = self.grid.index(*point)
             if (self.grid.inside(r,c) and safe[r,c] and np.isfinite(distances[r,c])
@@ -486,7 +497,7 @@ class Mission(Node):
                 else:
                     self.navigate(goal)
                 return True
-        self.rgb_end_reason,self.rgb_active = 'no_safe_step',None
+        self.end_rgb_approach('no_safe_step')
         return False
 
     def poll_nav_lifecycle(self):
@@ -602,7 +613,8 @@ class Mission(Node):
                 self.turn_to_goal()
                 return
             self.state = self.cancel_next
-            self.observe_until = time.monotonic()+self.cfg['observation_dwell']
+            starting_rgb = self.state=='OBSERVE' and getattr(self,'rgb_active',None) is not None
+            self.observe_until = time.monotonic()+(0. if starting_rgb else self.cfg['observation_dwell'])
             return
         tolerance = self.cfg.get('nav_goal_position_tolerance',0.0)
         if self.action_kind == 'navigate' and self.goal is not None and tolerance > 0:
@@ -793,10 +805,10 @@ class Mission(Node):
             # Give the bounded recovery action time to finish. No translation
             # toward an old bearing is allowed: OBSERVE must obtain fresh RGB.
             stale = candidate is not None and now-candidate['time']>3.0 and not recalling
-            if candidate is None or stale or now>self.rgb_until:
-                if not (stale and self.cfg.get('rgb_reacquire_view',False) and now<=self.rgb_until):
-                    self.rgb_end_reason = 'budget' if now>self.rgb_until else 'stale' if stale else 'missing'
-                    self.rgb_active = None
+            budget_expired = self.motion_time()>self.rgb_until
+            if candidate is None or stale or budget_expired:
+                if not (stale and self.cfg.get('rgb_reacquire_view',False) and not budget_expired):
+                    self.end_rgb_approach('budget' if budget_expired else 'stale' if stale else 'missing')
                 self.state,self.cancel_next = 'CANCELING','OBSERVE'
                 self.cancel_action()
                 return
@@ -1121,6 +1133,7 @@ class Mission(Node):
                     camera_surface_observations=self.surface_observations.tolist(),
                     rgb_approach_steps=getattr(self,'rgb_approaches',0),rgb_candidate=getattr(self,'rgb_active',None),
                     rgb_candidate_activations=getattr(self,'rgb_candidate_activations',0),
+                    rgb_resumptions=self.rgb_resumptions,
                     rgb_reacquisitions=getattr(self,'rgb_reacquisitions',0),
                     rgb_end_reason=getattr(self,'rgb_end_reason',None),
                     retired_frontiers=getattr(self,'retired_frontiers',0),
