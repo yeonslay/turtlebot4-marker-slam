@@ -21,8 +21,14 @@ scenes:
       - Seat counts define table dimensions only; no chairs are present.
       - The wall and floor extend 0.60 m south between the middle and right columns.
       - Glass appearance is visual only; windows retain solid wall collision and LiDAR returns.
-      - Three markers are randomized on boxes and walls only.
-    randomization: {enabled: true, seed: 4101, wall_marker_count: 1, spawn_clearance: 0.8, hidden_margin: 0.25}
+      - Three markers are randomized on boxes, walls and accessible column faces.
+    randomization:
+      enabled: true
+      seed: 4101
+      wall_marker_count: 1
+      column_marker_probability: 0.35
+      spawn_clearance: 0.8
+      hidden_margin: 0.25
     robot_spawn: {x: -8.4, y: -3.7, yaw: 1.5707963267948966}
     partitions:
       - {name: column_nw, x: -9.72, y: 5.35, sx: 0.62, sy: 0.65, height: 3.2, yaw: 0.0}
@@ -43,7 +49,7 @@ scenes:
       tabletop_height: 0.75
       wood_bounds: [-7.52, 5.61, -4.24, 3.44]
       edge_margin: 0.30
-    # Simulator-only truth: randomized on boxes/walls, never table legs.
+    # Simulator-only marker sizes and heights. The generator assigns the mounts.
     targets:
       - {id: 7, size: 0.20, z: 0.32}
       - {id: 15, size: 0.30, z: 0.32}

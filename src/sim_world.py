@@ -76,14 +76,65 @@ def target_hidden(scene,pose,target,grid=None):
     normal = np.array([math.cos(target['yaw']),math.sin(target['yaw'])])
     position = np.array([pose['x'],pose['y']])
     face = np.array([target['x'],target['y']])
-    if not target['attached_to'].startswith('wall_'):
-        return bool(np.dot(position-face,normal) >= scene['randomization']['hidden_margin'])
+    mount = target['attached_to']
+    if not mount.startswith('wall_'):
+        behind = np.dot(position-face,normal) >= scene['randomization']['hidden_margin']
+        if behind or not mount.startswith('column_'):
+            return bool(behind)
+        if 'yaw' in pose:
+            delta = face-position
+            bearing = math.atan2(delta[1],delta[0])-pose['yaw']
+            heading_error = abs(math.atan2(math.sin(bearing),math.cos(bearing)))
+            angular_radius = math.asin(min(1.,target['size']*.65/max(np.linalg.norm(delta),.001)))
+            # The RGB camera has a 66-degree horizontal FoV. Leave extra room
+            # for camera offset and the difference between expected and actual yaw.
+            if heading_error > math.radians(43.)+angular_radius:
+                return True
     if grid is None:
         xmin,_,ymin,_ = scene_bounds(scene)
         grid = Grid(scene_grid(scene),.05,(xmin,ymin,0.))
     tangent = np.array([-normal[1],normal[0]])
-    return all(not grid.line_clear(position,face-normal*.02+tangent*offset)
+    endpoint_offset = .04 if mount.startswith('column_') else .02
+    return all(not grid.line_clear(position,face-normal*endpoint_offset+tangent*offset)
                for offset in (-target['size']*.65,0.,target['size']*.65))
+
+
+def sample_body_marker_faces(body,target,rng):
+    for side in range(4):
+        yaw = body['yaw']+side*math.pi/2
+        inward = np.array([math.cos(yaw),math.sin(yaw)])
+        tangent = np.array([-inward[1],inward[0]])
+        depth,breadth = (body['sx'],body['sy']) if side % 2 == 0 else (body['sy'],body['sx'])
+        slide = breadth/2-target['size']*1.3/2-.08
+        if slide < 0:
+            continue
+        face = np.array([body['x'],body['y']])-inward*depth/2+tangent*rng.uniform(-slide,slide)
+        yield dict(target,x=float(face[0]),y=float(face[1]),yaw=float(yaw),attached_to=body['name']),face,inward,tangent
+
+
+def column_marker_candidates(scene,columns,target,targets,poses,grid,labels,component,rng):
+    half_paper = target['size']*.65
+    candidates = []
+    for column in columns:
+        if not half_paper < target.get('z',.35) < column['height']-half_paper:
+            continue
+        for candidate,face,inward,tangent in sample_body_marker_faces(column,target,rng):
+            if scene.get('appearance') == 'demo_room':
+                # On a flush column face the wall skirt can cover the paper.
+                face = face-inward*.025
+                candidate.update(x=float(face[0]),y=float(face[1]))
+            if any(np.linalg.norm(face-[t['x'],t['y']])<.75 for t in targets):
+                continue
+            view = face-inward
+            row,col = grid.index(*view)
+            if not grid.inside(row,col) or labels[row,col] != component:
+                continue
+            if not all(grid.line_clear(view,face-inward*.04+tangent*offset)
+                       for offset in (-half_paper,0.,half_paper)):
+                continue
+            if all(target_hidden(scene,pose,candidate,grid) for pose in poses):
+                candidates.append(candidate)
+    return candidates
 
 
 def randomize_layout(scene,rng):
@@ -129,7 +180,7 @@ def randomize_layout(scene,rng):
 
 
 def randomize_scene(template,seed):
-    """Sample start and occluded wall/box targets using simulator-only geometry."""
+    """Sample a start and hidden wall, box or column targets in the simulator."""
     scene = deepcopy(template)
     rng = np.random.default_rng(seed)
     scene['seed'] = int(seed)
@@ -137,7 +188,15 @@ def randomize_scene(template,seed):
     randomize_layout(scene,rng)
     wall_count = cfg.get('wall_marker_count',0)
     if not 0 <= wall_count < len(scene['targets']):
-        raise ValueError('wall_marker_count must retain at least one box target')
+        raise ValueError('wall_marker_count must retain at least one box or column target')
+    column_probability = float(cfg.get('column_marker_probability',0.))
+    if not 0. <= column_probability <= 1.:
+        raise ValueError('column_marker_probability must be between 0 and 1')
+    columns = [body for body in scene['partitions'] if body['name'].startswith('column_')]
+    if column_probability and not columns:
+        raise ValueError('column_marker_probability requires at least one column')
+    use_column = bool(column_probability and rng.random() < column_probability)
+    box_end = len(scene['targets'])-int(use_column)
     width,length = scene['room_size']
     xmin,_,ymin,_ = scene_bounds(scene)
     resolution = .05
@@ -155,21 +214,14 @@ def randomize_scene(template,seed):
         # The stock Undock action reverses ~0.35m then turns by pi.
         start = spawn-.35*np.array([math.cos(angle),math.sin(angle)])
         start_yaw = math.atan2(-math.sin(angle),-math.cos(angle))
+        poses = [dict(x=float(p[0]),y=float(p[1]),yaw=yaw) for p,yaw in ((spawn,angle),(start,start_yaw))]
         targets = []
         target_order = rng.permutation(scene['targets'])
-        indices = rng.choice(len(scene['obstacles']),len(scene['targets'])-wall_count,replace=False)
-        for target,index in zip(target_order[wall_count:],indices):
+        indices = rng.choice(len(scene['obstacles']),box_end-wall_count,replace=False)
+        for target,index in zip(target_order[wall_count:box_end],indices):
             body = scene['obstacles'][index]
             candidates = []
-            for side in range(4):
-                yaw = body['yaw']+side*math.pi/2
-                inward = np.array([math.cos(yaw),math.sin(yaw)])
-                tangent = np.array([-inward[1],inward[0]])
-                depth,breadth = (body['sx'],body['sy']) if side % 2 == 0 else (body['sy'],body['sx'])
-                slide = breadth/2-target['size']*1.3/2-.08
-                if slide < 0:
-                    continue
-                face = np.array([body['x'],body['y']])-inward*depth/2+tangent*rng.uniform(-slide,slide)
+            for candidate,face,inward,_ in sample_body_marker_faces(body,target,rng):
                 # Behind the printed plane at both endpoints, independently of camera yaw.
                 if min(np.dot(spawn-face,inward),np.dot(start-face,inward)) < cfg['hidden_margin']:
                     continue
@@ -181,13 +233,18 @@ def randomize_scene(template,seed):
                     continue
                 if not visibility_grid.line_clear(view,face-inward*.04):
                     continue
-                candidates.append(dict(target,x=float(face[0]),y=float(face[1]),yaw=float(yaw),attached_to=body['name']))
+                candidates.append(candidate)
             if not candidates:
                 break
             targets.append(candidates[rng.integers(len(candidates))])
         if len(targets) != len(indices):
             continue
-        poses = [dict(x=float(p[0]),y=float(p[1])) for p in (spawn,start)]
+        if use_column:
+            candidates = column_marker_candidates(scene,columns,target_order[-1],targets,poses,
+                                                  visibility_grid,labels,labels[row,col],rng)
+            if not candidates:
+                continue
+            targets.append(candidates[rng.integers(len(candidates))])
         for target in target_order[:wall_count]:
             candidates = []
             for name,yaw,center,tangent,span in [

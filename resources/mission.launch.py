@@ -11,6 +11,8 @@ from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 import yaml
 
+from osp_project.experiments import SIMULATION_MISSION_OVERRIDES
+
 
 NUMERIC_ENV = {'OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'1'}
 
@@ -39,7 +41,13 @@ def launch_setup(context):
     output = Path(LaunchConfiguration('output_directory').perform(context)).expanduser().resolve()
     output.mkdir(parents=True,exist_ok=True)
     config = LaunchConfiguration('config').perform(context)
-    settings = yaml.safe_load(Path(config).read_text(encoding='utf-8'))
+    config_text = Path(config).read_text(encoding='utf-8')
+    settings = yaml.safe_load(config_text)
+    sim = LaunchConfiguration('use_sim_time')
+    mission = settings['mission']['ros__parameters']
+    if sim.perform(context) == 'true':
+        mission.update(SIMULATION_MISSION_OVERRIDES)
+        config_text = yaml.safe_dump(settings,sort_keys=False)
     tuning = settings.get('navigation_tuning',{}).get('ros__parameters',{})
     vx,wz = tuning.get('max_linear_speed',.20),tuning.get('max_angular_speed',.55)
     if not 0<vx<=.30 or not 0<wz<=.8:
@@ -69,7 +77,6 @@ def launch_setup(context):
         # controller_server: the vendor 14 stayed at zero in 3/3, 3 drove off in 3/3.
         controller['PathAlignCritic']['cost_weight'] = float(align)
     # Final yaw is handled by the mission's Spin, after Nav2 releases the goal.
-    mission = settings['mission']['ros__parameters']
     depth_topic = mission.get('depth_obstacle_topic','')
     if depth_topic:
         add_depth_obstacles(nav,depth_topic)
@@ -97,8 +104,8 @@ def launch_setup(context):
     slam['slam_toolbox']['ros__parameters']['odom_frame'] = 'mission_odom'
     generated_slam = output/'effective_slam.yaml'
     generated_slam.write_text(yaml.safe_dump(slam),encoding='utf-8')
-    (output/'effective_mission.yaml').write_text(Path(config).read_text(encoding='utf-8'),encoding='utf-8')
-    sim = LaunchConfiguration('use_sim_time')
+    effective_mission = output/'effective_mission.yaml'
+    effective_mission.write_text(config_text,encoding='utf-8')
     use_sim = {'use_sim_time':ParameterValue(sim,value_type=bool)}
     nodes = [
         Node(package='osp_project',executable='origin_anchor',name='origin_anchor',output='screen',
@@ -112,7 +119,7 @@ def launch_setup(context):
         Node(package='osp_project',executable='perception',name='perception',output='screen',
              parameters=[config,use_sim],additional_env=NUMERIC_ENV),
         Node(package='osp_project',executable='mission',name='mission',output='screen',
-             parameters=[config,use_sim],additional_env=NUMERIC_ENV),
+             parameters=[str(effective_mission),use_sim],additional_env=NUMERIC_ENV),
         Node(package='osp_project',executable='recorder',name='recorder',output='screen',
              parameters=[config,use_sim,{'output_directory':str(output),
                          'require_depth_evidence':bool(depth_topic)}]),

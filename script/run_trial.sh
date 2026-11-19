@@ -6,7 +6,7 @@ label="${1:?trial label required}"
 case "$label" in *[!a-z0-9_]*|'') exit 2;; esac
 trial="run/tuning_validation/$label"
 python3 src/experiments.py prepare "$label"
-wall_timeout=$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1]))["settings"].get("wall_timeout",720)))' "$trial/manifest.json")
+wall_timeout=$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1]))["settings"]["wall_timeout"]))' "$trial/manifest.json")
 trap 'docker stop osp-jazzy-gpu0 >/dev/null' EXIT
 docker stop osp-jazzy-gpu0 >/dev/null
 docker start osp-jazzy-gpu0 >/dev/null
@@ -49,6 +49,6 @@ while [ ! -f "$trial/simulation_evaluation.json" ] && [ "$SECONDS" -lt "$deadlin
     python3 src/experiments.py progress "$label"
 done
 test -f "$trial/simulation_evaluation.json"
-docker exec osp-jazzy-gpu0 bash -c 'source /opt/ros/jazzy/setup.bash && python3 src/capture_environment.py' > "$trial/capture.log" 2>&1
+docker exec osp-jazzy-gpu0 bash -c 'source /opt/ros/jazzy/setup.bash && source run/install/setup.bash && python3 src/capture_environment.py' > "$trial/capture.log" 2>&1
 cp -r run/captures "$trial/captures"
 python3 src/experiments.py report

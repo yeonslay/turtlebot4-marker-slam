@@ -811,6 +811,34 @@ def test_demo_wall_targets_are_outside_trim_and_visible_from_reachable_view():
                 assert ymin+.074<=target['y']<=ymax-.074
 
 
+@pytest.mark.parametrize('seed,side',[(2,True),(3,False)])
+def test_demo_randomizes_hidden_column_markers_on_front_and_side(seed,side):
+    template = load_scene(config_path='resources/demo_boxes_walls.yaml')
+    scene = randomize_scene(template,seed)
+    assert randomize_scene(template,seed) == scene
+    columns = [t for t in scene['targets'] if t['attached_to'].startswith('column_')]
+    assert len(scene['targets']) == 3 and len(columns) == 1
+    target = columns[0]
+    inward = np.array([math.cos(target['yaw']),math.sin(target['yaw'])])
+    assert bool(abs(inward[0]) > .9) == side
+    face = np.array([target['x'],target['y']])
+    tangent = np.array([-inward[1],inward[0]])
+    view = face-inward
+    xmin,_,ymin,_ = scene_bounds(scene)
+    grid = Grid(scene_grid(scene),.05,(xmin,ymin,0.))
+    start = scene['robot_start_expected']
+    _,distances = grid.reachable((start['x'],start['y']),.30)
+    assert np.isfinite(distances[grid.index(*view)])
+    for name in ('robot_spawn','robot_start_expected'):
+        assert target_hidden(scene,scene[name],target,grid)
+    for offset in (-target['size']*.65,0.,target['size']*.65):
+        assert grid.line_clear(view,face-inward*.04+tangent*offset)
+    camera = dict(x=view[0],y=view[1],yaw=target['yaw'])
+    assert not target_hidden(scene,camera,target,grid)
+    camera['yaw'] += math.pi
+    assert target_hidden(scene,camera,target,grid)
+
+
 def test_observed_surface_endpoint_tolerance_stays_on_visible_side():
     cells=np.zeros((60,60),dtype=int)
     cells[:,30:34]=100

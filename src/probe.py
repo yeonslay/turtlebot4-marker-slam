@@ -99,8 +99,10 @@ def main(validate_start=False):
             if actual is not None:
                 error = math.hypot(actual['x']-expected['x'],actual['y']-expected['y'])
                 angle_error = abs(math.atan2(math.sin(actual['yaw']-expected['yaw']),math.cos(actual['yaw']-expected['yaw'])))
-                box_targets = [t for t in scene['targets'] if not t.get('attached_to','').startswith('wall_')]
-                margin = min((actual['x']-t['x'])*math.cos(t['yaw'])+(actual['y']-t['y'])*math.sin(t['yaw']) for t in box_targets)
+                box_names = {body['name'] for body in scene['obstacles']}
+                box_targets = [t for t in scene['targets'] if t.get('attached_to') in box_names]
+                margin = min(((actual['x']-t['x'])*math.cos(t['yaw'])+(actual['y']-t['y'])*math.sin(t['yaw'])
+                              for t in box_targets),default=None)
                 hidden = all(target_hidden(scene,actual,t) for t in scene['targets'])
                 visible = node.seen_ids & {t['id'] for t in scene['targets']}
                 valid = valid and error < .15 and angle_error < .15 and hidden and not visible

@@ -19,7 +19,7 @@ from osp_project.perception import tf_parts
 from osp_project.mission import grid_from_msg, yaw
 from osp_project.sim_world import evaluate_map, room_wall_segments, scene_bounds
 from osp_project.storage import atomic_write
-from osp_project.experiments import fixed_frame_evaluation, saved_result_evaluation
+from osp_project.experiments import SIMULATION_WALL_TIMEOUT, fixed_frame_evaluation, saved_result_evaluation
 
 
 class Evaluation(Node):
@@ -127,7 +127,7 @@ class Evaluation(Node):
         self.trace.flush()
 
 
-def main(output='run',wall_timeout=720.):
+def main(output='run',wall_timeout=SIMULATION_WALL_TIMEOUT):
     rclpy.init(args=[])
     output = Path(output)
     node = Evaluation(output)
@@ -274,6 +274,6 @@ if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument('--output',default='run')
-    parser.add_argument('--wall-timeout',type=float,default=720.)
+    parser.add_argument('--wall-timeout',type=float,default=SIMULATION_WALL_TIMEOUT)
     args = parser.parse_args()
     raise SystemExit(main(args.output,args.wall_timeout))

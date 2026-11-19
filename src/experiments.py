@@ -12,6 +12,10 @@ import shutil
 import yaml
 
 
+SIMULATION_MISSION_OVERRIDES = {'duration': 600.0, 'mission_time_source': 'ros'}
+SIMULATION_WALL_TIMEOUT = 1900
+
+
 def saved_result_evaluation(root,status):
     """Check the delivered map and marker coordinates, without full-map thresholds."""
     if not status or not status.get('run_id'):
@@ -81,7 +85,9 @@ def prepare(label):
     if Path('run/HANDOFF_PAUSE').exists():
         raise SystemExit('Experiments paused for handoff: remove run/HANDOFF_PAUSE when ready to resume.')
     matrix = yaml.safe_load(Path('resources/experiments.yaml').read_text())
-    settings = matrix['trials'][label]
+    settings = dict(matrix['trials'][label])
+    settings['mission'] = {**settings.get('mission',{}),**SIMULATION_MISSION_OVERRIDES}
+    settings['wall_timeout'] = max(SIMULATION_WALL_TIMEOUT,int(settings.get('wall_timeout',SIMULATION_WALL_TIMEOUT)))
     output = Path(matrix['output'])/label
     output.mkdir(parents=True,exist_ok=False)
     simulation = yaml.safe_load(Path(settings.get('simulation_config','resources/simulation.yaml')).read_text())
@@ -102,7 +108,7 @@ def prepare(label):
     mission = yaml.safe_load(Path(settings.get('mission_config','resources/mission.yaml')).read_text())
     if 'mission_config' not in settings:
         mission['mission']['ros__parameters']['finish_on_all_approached'] = False
-    mission['mission']['ros__parameters'].update(settings.get('mission',{}))
+    mission['mission']['ros__parameters'].update(settings['mission'])
     mission.setdefault('navigation_tuning',{'ros__parameters':{}})['ros__parameters'].update(settings.get('navigation',{}))
     mission['slam_tuning'] = {'ros__parameters':settings.get('slam',{})}
     (output/'simulation.yaml').write_text(yaml.safe_dump(simulation,sort_keys=False))
