@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>시뮬레이션 실험 보드</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="title">
+      <h1>시뮬레이션 실험 보드</h1>
+      <p class="muted" id="roots">시험 폴더를 찾는 중</p>
+    </div>
+    <div class="counts" id="counts" aria-live="polite"></div>
+    <div class="controls">
+      <label><input type="checkbox" id="showSlam" checked> SLAM 지도</label>
+      <label><input type="checkbox" id="showTruth" checked> 정답 배치</label>
+      <label><input type="checkbox" id="showAll"> 종료된 시험 모두</label>
+      <span class="muted" id="updated"></span>
+    </div>
+  </header>
+
+  <ul class="legend" aria-label="그림 범례">
+    <li><span class="key path"></span>지나온 길(진할수록 최근)</li>
+    <li><span class="key robot"></span>로봇</li>
+    <li><span class="key goal"></span>현재 목표</li>
+    <li><span class="key start"></span>출발</li>
+    <li><span class="key marker unseen"></span>마커 · 발견 전</li>
+    <li><span class="key marker confirmed"></span>확정</li>
+    <li><span class="key marker approached"></span>접근 완료</li>
+  </ul>
+
+  <main>
+    <p class="empty" id="empty" hidden>표시할 시험이 없습니다. 시험이 시작되면 자동으로 나타납니다.</p>
+    <section class="grid" id="grid" aria-label="시험 목록"></section>
+  </main>
+
+  <dialog id="detail" aria-labelledby="detailTitle">
+    <div class="detail-head">
+      <div>
+        <h2 id="detailTitle"></h2>
+        <p class="muted" id="detailWhere"></p>
+      </div>
+      <button id="close" type="button">닫기</button>
+    </div>
+    <div class="detail-body">
+      <div class="detail-map">
+        <canvas id="bigMap" width="1100" height="660" role="img" aria-label="선택한 시험의 지도와 경로"></canvas>
+        <div class="tip" id="tip" hidden></div>
+      </div>
+      <aside class="detail-side">
+        <dl class="stats" id="detailStats"></dl>
+        <h3>마커</h3>
+        <table class="table" id="markerTable">
+          <thead><tr><th>ID</th><th>붙은 곳</th><th>상태</th><th>확정 시각</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <h3>SLAM 지도 진행</h3>
+        <div id="progressChart" class="chart"></div>
+        <h3>최근 상태 변화</h3>
+        <ol class="events" id="events"></ol>
+        <details>
+          <summary>계획기 진단</summary>
+          <dl class="kv" id="planning"></dl>
+        </details>
+      </aside>
+    </div>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>
