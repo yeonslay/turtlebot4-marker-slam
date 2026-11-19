@@ -1,5 +1,6 @@
 """Fresh online SLAM + stock Jazzy Nav2 + custom mission, without AMCL."""
 from pathlib import Path
+import math
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -104,9 +105,12 @@ def launch_setup(context):
     if mission.get('nav_goal_position_tolerance',0.) > 0:
         nav['controller_server']['ros__parameters']['general_goal_checker']['xy_goal_tolerance'] = mission['nav_goal_position_tolerance']
         nav['planner_server']['ros__parameters']['GridBased']['tolerance'] = .06
+    inflation_radius = float(tuning.get('inflation_radius',.45))
+    if not math.isfinite(inflation_radius) or inflation_radius <= 0:
+        raise ValueError('inflation_radius must be finite and positive')
     for name in ('local_costmap','global_costmap'):
         params = nav[name][name]['ros__parameters']
-        params['inflation_layer']['inflation_radius'] = .45
+        params['inflation_layer']['inflation_radius'] = inflation_radius
     behavior = nav['behavior_server']['ros__parameters']
     behavior.update(max_rotational_vel=min(wz,.6),min_rotational_vel=.15,rotational_acc_lim=.8)
     if 'velocity_smoother' in nav:

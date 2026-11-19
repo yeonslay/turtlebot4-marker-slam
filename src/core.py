@@ -150,7 +150,7 @@ class Grid:
         traversable = safe.copy()
         if not safe[row,col]:
             # Connect only this start to the normal safe region. The rest of the
-            # map retains 0.30m clearance; never globally shrink obstacles.
+            # map retains the configured clearance; only the departure is relaxed.
             hard = free & (distance*self.resolution >= min(clearance,minimum_clearance))
             if not hard[row,col]:
                 return safe,np.full(safe.shape,np.inf)

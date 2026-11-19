@@ -324,6 +324,8 @@ Nav2의 **NavFn**이 알려진 빈 공간에서 전역 경로를 만들고, **MP
 |---|---|---|
 | `duration` | 600 | 제한 시간(초). 실기는 실제 경과 시간(`mission_time_source: steady`) |
 | `navigation_retry_limit` / `navigation_retry_delay` / `navigation_retry_wait` | 2 / 0.75 / 5.0 | 같은 목표 재시도 횟수 / 지연 / 경로 재확인 대기(초) |
+| `clearance` | 0.25 | 목표 계획에서 로봇 중심과 장애물 사이 거리(m) |
+| `navigation_tuning.inflation_radius` | 0.35 | Nav2 장애물 비용 확장 반경(m) |
 | `marker_size` | 0 | 인쇄한 마커 한 변(m). 넣으면 관측·접근 거리를 카메라 한계로 줄임 |
 | `camera_observation_range` / `surface_standoff` | 2.4 / 1.8 | 면을 "봤다"고 칠 거리 / 관측 위치까지 거리(m) |
 | `confirmation_hits` / `observation_dwell` | 5 / 2.0 | 확정에 필요한 표본 수 / 도착 후 관측 시간(초) |

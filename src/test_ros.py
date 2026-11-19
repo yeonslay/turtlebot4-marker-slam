@@ -270,3 +270,27 @@ def test_tf_wait_receives_requested_time_instead_of_reusing_old_pose():
     finally:
         if timer is not None:timer.join()
         rclpy.shutdown()
+
+
+def test_hardware_launch_applies_tighter_clearance_and_inflation(tmp_path):
+    import importlib.util
+    from pathlib import Path
+    from launch import LaunchContext
+    from ament_index_python.packages import get_package_share_directory
+    import yaml
+    root=Path(__file__).parents[1]
+    spec=importlib.util.spec_from_file_location('mission_launch_tuning',root/'resources/mission.launch.py')
+    launch=importlib.util.module_from_spec(spec);spec.loader.exec_module(launch)
+    context=LaunchContext()
+    context.launch_configurations.update(config=str(root/'resources/mission_r32_hardware.yaml'),
+        output_directory=str(tmp_path),use_sim_time='false',bringup='true',rviz='false')
+    launch.launch_setup(context)
+    generated=yaml.safe_load((tmp_path/'effective_nav2.yaml').read_text())
+    original=yaml.safe_load((Path(get_package_share_directory('turtlebot4_navigation'))/'config/nav2.yaml').read_text())
+    mission=yaml.safe_load((tmp_path/'effective_mission.yaml').read_text())
+    assert mission['mission']['ros__parameters']['clearance']==.25
+    for name in ('local_costmap','global_costmap'):
+        actual=generated[name][name]['ros__parameters']
+        assert actual['inflation_layer']['inflation_radius']==.35
+        assert actual['footprint']==original[name][name]['ros__parameters']['footprint']
+    assert generated['collision_monitor']['ros__parameters']['source_timeout']==original['collision_monitor']['ros__parameters']['source_timeout']

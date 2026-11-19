@@ -41,7 +41,8 @@ mission:
     mission_time_source: steady
     target_count: 3
     finish_on_all_approached: true
-    clearance: 0.3
+    # Centre-to-obstacle planning clearance; robot footprint remains in Nav2.
+    clearance: 0.25
     sensor_timeout: 2.0
     # Hold still, instead of ending the trial, while a sensor stream is briefly stale.
     health_grace: 10.0
@@ -132,6 +133,7 @@ recorder:
 navigation_tuning:
   ros__parameters:
     transform_wait_timeout: 0.5
+    inflation_radius: 0.35
     max_linear_speed: 0.25
     max_angular_speed: 0.65
     # MPPI starts turning to the goal heading this close to the goal (vendor
