@@ -57,7 +57,7 @@ button:disabled { opacity: .48; cursor: default; }
   border: 1px solid var(--line);
   border-radius: 12px;
 }
-.mission-bar { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; margin-bottom: 14px; }
+.mission-bar { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) auto; margin-bottom: 14px; }
 .mission-item { min-width: 0; padding: 13px 18px; }
 .mission-item + .mission-item { border-left: 1px solid var(--line); }
 .mission-item strong { display: block; font-size: 19px; line-height: 1.35; margin-top: 3px; }

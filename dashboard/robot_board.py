@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
+import re
 from pathlib import Path
 import secrets
 import signal
@@ -17,7 +18,7 @@ import threading
 import time
 
 from board_core import (COLLISION_ACTIONS, goal_summary, map_cell, marker_summary, mission_display,
-                        scan_summary, status_digest, topic, transform_point, valid_request)
+                        battery_summary, scan_summary, status_digest, topic, transform_point, valid_request)
 
 HERE = Path(__file__).resolve().parent
 STATIC = {'/': ('index.html', 'text/html; charset=utf-8'), '/index.html': ('index.html', 'text/html; charset=utf-8'),
@@ -152,6 +153,36 @@ class BoardControl:
         return {'enabled': True, 'prepare_enabled': bool(self.prepare_script), 'token': self.token, 'busy': self.busy, 'last': self.last}
 
 
+def poll_robot_battery(monitor, host, stopped):
+    """Optional key-authenticated read when the robot's DDS battery bridge is stale."""
+    script = (HERE/'battery_probe.py').read_text()
+    while not stopped.is_set():
+        try:
+            result = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3', host,
+                                     'source /etc/turtlebot4/setup.bash && exec /usr/bin/python3 -'],
+                                    input=script, text=True, capture_output=True, timeout=20)
+            value = json.loads(result.stdout.strip().splitlines()[-1])
+            now = time.time()
+            with monitor.lock:
+                battery = value.get('battery')
+                if battery:
+                    percentage = battery['percentage']
+                    battery.update(percentage=round(percentage*100) if math.isfinite(percentage)
+                                   and 0 <= percentage <= 1 else None,
+                                   voltage=battery['voltage'] if math.isfinite(battery['voltage']) else None,
+                                   current=battery['current'] if math.isfinite(battery['current']) else None,
+                                   source='SSH /_do_not_use/battery_state', received=now,
+                                   stamp=now-battery.pop('age'))
+                    monitor.batteries['ssh'] = battery
+                dock = value.get('dock')
+                if dock:
+                    dock.update(received=now, stamp=now-dock.pop('age'))
+                    monitor.docks['ssh'] = dock
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, IndexError) as exc:
+            monitor.get_logger().warning(f'Battery SSH read unavailable: {exc}', throttle_duration_sec=30.)
+        stopped.wait(2.)
+
+
 def run(args):
     import cv2
     import numpy as np
@@ -164,7 +195,8 @@ def run(args):
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
     from rclpy.signals import SignalHandlerOptions
     from rclpy.time import Time
-    from sensor_msgs.msg import Image, LaserScan
+    from sensor_msgs.msg import BatteryState, Image, LaserScan
+    from irobot_create_msgs.msg import DockStatus
     from std_msgs.msg import String
     from tf2_ros import Buffer, TransformListener
     from board_render import render_map, render_scan
@@ -188,10 +220,17 @@ def run(args):
             self.create_subscription(CollisionMonitorState, topic(base, 'collision_monitor_state'), self.on_collision, 10)
             self.create_subscription(Image, topic(base, args.rgb), self.on_camera, qos_profile_sensor_data)
             self.create_subscription(NavPath, topic(base, 'plan'), self.on_plan, 10)
+            for source in ('battery_state', '_do_not_use/battery_state'):
+                self.create_subscription(BatteryState, topic(base, source),
+                    lambda message, source=source: self.on_battery(message, topic(base, source)), qos_profile_sensor_data)
+            for source in ('dock_status', '_do_not_use/dock_status'):
+                self.create_subscription(DockStatus, topic(base, source),
+                    lambda message, source=source: self.on_dock(message, topic(base, source)), qos_profile_sensor_data)
             self.create_timer(1.0, self.render)
 
         def reset(self):
             self.grids = {}
+            self.batteries, self.docks = {}, {}
             self.scan = self.collision = None
             self.status = {}
             self.plan, self.plan_count = [], 0
@@ -225,6 +264,21 @@ def run(args):
             with self.lock:
                 self.scan = message
                 self.mark('scan')
+
+        def on_battery(self, message, source):
+            percentage = message.percentage
+            with self.lock:
+                self.batteries[source] = dict(source=source, received=time.time(),
+                    stamp=message.header.stamp.sec+message.header.stamp.nanosec/1e9,
+                    percentage=round(percentage*100) if math.isfinite(percentage) and 0 <= percentage <= 1 else None,
+                    voltage=message.voltage if math.isfinite(message.voltage) else None,
+                    current=message.current if math.isfinite(message.current) else None,
+                    status=message.power_supply_status)
+
+        def on_dock(self, message, source):
+            with self.lock:
+                self.docks[source] = dict(received=time.time(), docked=message.is_docked,
+                    stamp=message.header.stamp.sec+message.header.stamp.nanosec/1e9)
 
         def on_status(self, message):
             try:
@@ -367,6 +421,7 @@ def run(args):
                 status, ages = dict(self.status), dict(self.timestamps)
                 pose, scan = self.robot_pose, scan_summary(self.scan)
                 snapshot = {
+                    'battery': battery_summary(self.batteries, self.docks, time.time()),
                     'collision_monitor': self.collision, 'robot_cell': self.cell, 'robot_pose': pose,
                     'pose_age_s': self.pose_age_s, 'plan_count': self.plan_count,
                     'map_layers': dict(self.map_layers),
@@ -388,6 +443,9 @@ def run(args):
 
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     monitor = Monitor()
+    battery_stopped = threading.Event()
+    if args.battery_ssh:
+        threading.Thread(target=poll_robot_battery, args=(monitor,args.battery_ssh,battery_stopped), daemon=True).start()
     control = BoardControl(monitor, args.namespace, args.prepare_script) if args.enable_control else None
     worker = threading.Thread(target=rclpy.spin, args=(monitor,), daemon=True)
     worker.start()
@@ -400,6 +458,7 @@ def run(args):
     except KeyboardInterrupt:
         pass
     finally:
+        battery_stopped.set()
         server.server_close()
         rclpy.try_shutdown()
         worker.join(timeout=2)
@@ -419,8 +478,11 @@ def main():
     parser.add_argument('--sim', action='store_true', help='Use the simulator /clock for TF freshness')
     parser.add_argument('--enable-control', action='store_true',
                         help='Show start/stop buttons that call /osp/start and /osp/stop')
+    parser.add_argument('--battery-ssh', help='Optional user@robot IPv4/hostname for key-authenticated battery reads')
     parser.add_argument('--prepare-script', type=Path, help='Local hardware preparation script')
     args = parser.parse_args()
+    if args.battery_ssh and (args.sim or not re.fullmatch(r'[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+', args.battery_ssh)):
+        parser.error('--battery-ssh expects user@host in hardware mode')
     if args.prepare_script and (not args.enable_control or args.sim or args.host != '127.0.0.1'
                                 or not args.prepare_script.is_file()):
         parser.error('--prepare-script requires a local file and loopback hardware control')

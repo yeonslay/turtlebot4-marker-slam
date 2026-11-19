@@ -10,11 +10,16 @@ from urllib.parse import urlsplit
 
 STATE_LABELS = {
     'READY': '시작 대기', 'EXPLORE': '다음 목표 고르는 중', 'PLANNING': '목표 계산 중',
-    'NAVIGATE': '이동 중', 'OBSERVE': '멈춰서 관측 중', 'SCAN': '제자리 회전',
+    'NAVIGATE': '이동 중', 'NAV_WAIT': '현재 목표 재시도 대기', 'OBSERVE': '멈춰서 관측 중', 'SCAN': '제자리 회전',
     'CANCELING': '목표 취소 중', 'FINISHING': '종료 처리 중', 'FINISHED': '종료'}
 REASON_LABELS = {
     'targets_complete': '마커 3개 확정·접근 완료', 'time_limit': '제한 시간 도달',
     'no_safe_route': '갈 수 있는 목표 없음', 'operator_stop': '사용자 정지',
+    'nav2_start_occupied': '로봇 현재 위치가 장애물 안전 영역 안에 있음',
+    'nav2_start_unknown': '로봇 현재 위치의 비용 지도 미확인',
+    'nav2_start_outside_map': '로봇 현재 위치가 비용 지도 밖임',
+    'navigation_retry_exhausted': '현재 목표 재시도 횟수 소진',
+    'navigation_retry_goal_blocked': '재시도 중 현재 목표의 안전 경로를 확인하지 못함',
     'bumper_contact': '범퍼 접촉', 'cliff_detected': '낭떠러지 감지', 'wheel_stall': '바퀴 걸림',
     'wheel_drop': '바퀴 들림', 'action_acceptance_timeout': 'Nav2가 목표를 받지 않음',
     'action_cancel_timeout': 'Nav2 목표 취소가 끝나지 않음'}
@@ -93,7 +98,7 @@ def goal_summary(status, pose):
 
 STATUS_FIELDS = ('run_id', 'state', 'reason', 'elapsed', 'remaining', 'time_source', 'observed_views',
                  'settled_arrivals', 'translation_stalls', 'rear_turns', 'health_pauses', 'health_problem',
-                 'deferred_targets', 'last_navigation_result', 'readiness', 'stop_confirmed',
+                 'navigation_retries', 'navigation_retry_reason', 'deferred_targets', 'last_navigation_result', 'readiness', 'stop_confirmed',
                  'rgb_candidate', 'retired_frontiers', 'marker_range_limit')
 
 
@@ -155,3 +160,23 @@ def valid_request(headers, token):
     return (parsed.scheme in ('http', 'https') and parsed.netloc == host
             and headers.get('Content-Type', '').split(';', 1)[0] == 'application/json'
             and hmac.compare_digest(headers.get('X-OSP-Control-Token', '').encode(), token.encode()))
+
+
+def battery_summary(samples, docks, now):
+    """Prefer the newest battery measurement across the bridge and robot topics."""
+    if not samples:
+        return dict(percentage=None, state='수신 대기', stale=True, age_s=None)
+    value = max(samples.values(), key=lambda item: item['stamp'] or item['received'])
+    age = max(0., now-value['received'], now-value['stamp'] if value['stamp'] else 0.)
+    stale = age > 15.
+    dock = max(docks.values(), key=lambda item: item['stamp'] or item['received']) if docks else None
+    docked = (dock['docked'] if dock and now-dock['received'] <= 15.
+              and (not dock['stamp'] or now-dock['stamp'] <= 15.) else None)
+    status, current = value['status'], value['current']
+    state = {1:'충전 중', 2:'방전 중', 3:'충전 중지', 4:'완충'}.get(status,'충전 상태 미확인')
+    if status == 0 and docked and current is not None and current > .05:
+        state = '충전 중 (전류 기준)'
+    if stale:
+        state = '수신 지연 · 마지막 값'
+    return dict(percentage=value['percentage'], voltage=value['voltage'], current=current,
+                state=state, stale=stale, age_s=round(age,1), docked=docked, source=value['source'])

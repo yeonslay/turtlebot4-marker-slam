@@ -183,6 +183,8 @@ function renderDiagnostics(data) {
     ["로봇 위치", pose ? `${number(pose[0])}, ${number(pose[1])}m` : "TF 대기"],
     ["Nav2 경로 갱신", `${data.plan_count ?? 0}회`],
     ["마지막 도착 판정", nav ? `${nav.accepted ? "도착" : "실패"} · 오차 ${number(nav.position_error_m)}m` : "—"],
+    ["현재 목표 재시도", status.navigation_retries],
+    ["최근 Nav2 오류", nav?.error_code ? `${nav.error_code} · ${nav.error_msg || ""}` : "—"],
     ["관측 횟수", status.observed_views],
     ["정지 도착 / 이동 정체", `${status.settled_arrivals ?? "—"} / ${status.translation_stalls ?? "—"}`],
     ["뒤쪽 목표 회전 / 센서 일시정지", `${status.rear_turns ?? "—"} / ${status.health_pauses ?? "—"}`],
@@ -223,6 +225,13 @@ function render(data) {
   byId("goal-detail").textContent = goal
     ? `목표 좌표 ${number(goal.x)}, ${number(goal.y)}m · 직선거리 표시`
     : "다음 목표 계산 또는 대기 중";
+  const battery = data.battery || {};
+  byId("battery-level").textContent = battery.percentage == null ? "—" : `${battery.percentage}%`;
+  byId("battery-level").className = battery.stale ? "warn" : "";
+  byId("battery-detail").textContent = [battery.state || "수신 대기",
+    battery.age_s == null ? null : `${number(battery.age_s, 1)}초 전`,
+    !battery.stale && battery.current != null ? `${number(battery.current, 2)}A` : null
+  ].filter(Boolean).join(" · ");
   renderControl(control, status, statusStale);
   renderMarkers(data.markers || {}, data.latest_confirmation, data.server_time);
   renderMap(data);
@@ -252,6 +261,8 @@ async function poll() {
     render(lastState);
   } catch (error) {
     byId("robot-start").disabled = true;
+    byId("battery-detail").textContent = "보드 연결 끊김 · 마지막 값";
+    byId("battery-level").className = "warn";
     byId("connection").textContent = "보드 연결 끊김";
     byId("connection").classList.add("offline");
     byId("warning").textContent = `보드 서버 응답 없음 · ${error.message}`;

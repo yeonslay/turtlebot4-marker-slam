@@ -275,3 +275,18 @@ def test_prepare_runs_local_terminal_only_while_idle(monkeypatch):
     assert control.request('prepare')['last']['success']
     terminal.assert_called_once()
     client.call_async.assert_not_called()
+
+
+def test_battery_prefers_fresh_robot_value_over_old_bridge_and_marks_stale():
+    from board_core import battery_summary
+    old = dict(stamp=10., received=20., percentage=16, current=.6, voltage=14.8,
+               status=0, source='/battery_state')
+    raw = dict(old, stamp=25., received=25., percentage=52, source='/_do_not_use/battery_state')
+    samples = {'bridge':old, 'raw':raw}
+    docks = {'raw':dict(stamp=25., received=25., docked=True)}
+    fresh = battery_summary(samples,docks,26.)
+    assert fresh['percentage']==52 and fresh['source']==raw['source']
+    assert fresh['state']=='충전 중 (전류 기준)' and not fresh['stale']
+    assert battery_summary(samples,docks,41.)['stale']
+    assert battery_summary({}, {},26.)['percentage'] is None
+    assert battery_summary(samples,{},26.)['state']=='충전 상태 미확인'
