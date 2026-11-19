@@ -1502,7 +1502,8 @@ def test_hardware_corridor_yields_to_marker_goal():
     cells[20, :] = cells[60, :] = 100
     grid = Grid(cells, .05, (0., 0., 0.))
     robot = np.array([1.025, 2.025, 0.])
-    settings = dict(simple_remaining=600., corridor_forward=True)
+    settings = dict(simple_remaining=600., corridor_forward=True,
+                    exploration=dict(positions=[robot[:2]],local_goals=2))
     forward, _ = plan_mission_goal(grid, robot, .3, [], [], [], **settings)
     assert forward[3] == 'corridor'
     marker = dict(id=7, x=2., y=3.025, confirmed=False, approached=False,
@@ -1560,3 +1561,50 @@ def test_costmap_start_problem_is_not_reported_as_every_goal_unreachable(value,r
     goal,diag=plan_mission_goal(grid,robot,.3,[],[],[],simple_remaining=600.,detour_costmap=costmap)
     assert goal is None and diag['rejection_reason']==reason
     assert diag['reachable_cells']>100 and 'nav2_filtered_goal_cells' not in diag
+
+
+def test_unvisited_region_receives_goal_after_two_local_observations(monkeypatch):
+    import core
+    grid=Grid(np.zeros((220,160),dtype=int),.05,(0.,0.,0.))
+    robot=np.array([2.,2.,0.])
+    local=(3.,2.,0.,'inspect');upper=(3.,8.,math.pi/2,'inspect')
+    surfaces=np.array([[4.,2.,-1.,0.],[3.,9.,0.,-1.]])
+    seen=np.empty((0,4));covered=np.zeros(2,dtype=bool);available=np.ones(2,dtype=bool)
+    monkeypatch.setattr(core,'inspection_candidates',lambda *a,**k:([local,upper],surfaces,covered,available))
+    monkeypatch.setattr(core,'frontier_candidates',lambda *a,**k:[])
+    monkeypatch.setattr(core,'mapping_gain',lambda *a,**k:0.)
+    monkeypatch.setattr(core,'surface_weights',lambda *a,**k:np.array([3.,1.]))
+    monkeypatch.setattr(core,'visible_surface_patches',lambda g,s,p,r:np.array([p[1]==2.,p[1]==8.]))
+    progress=dict(positions=[(2.,2.),(2.,3.)],local_goals=1)
+    kwargs=dict(observed_surfaces=seen,simple_remaining=600.,exploration=progress)
+    assert plan_mission_goal(grid,robot,.25,[],[],[],**kwargs)[0]==local
+    progress['local_goals']=2
+    goal,diag=plan_mission_goal(grid,robot,.25,[],[],[],**kwargs)
+    assert goal==upper and diag['selection_policy']=='unvisited_region'
+    assert diag['unvisited_region_candidates']==1 and not len(seen)
+    # Actually travelling there retires its spatial novelty, not its camera faces.
+    progress['positions'].append((3.,8.))
+    assert plan_mission_goal(grid,robot,.25,[],[],[],**kwargs)[0]==local
+    assert not covered.any()
+    # A remote view outside the remaining time budget cannot override a local goal.
+    progress['positions'].pop();kwargs['simple_remaining']=30.
+    assert plan_mission_goal(grid,robot,.25,[],[],[],**kwargs)[0]==local
+
+
+def test_area_priority_prefers_unvisited_room_over_thin_leftover_aisle(monkeypatch):
+    import core
+    cells=np.full((220,240),100,dtype=int)
+    cells[10:100,10:220]=0
+    cells[80:210,24:36]=0
+    cells[90:210,60:220]=0
+    grid=Grid(cells,.05,(0.,0.,0.));robot=np.array([3.,2.,0.])
+    local=(3.,2.,0.,'look');thin=(1.5,7.,0.,'inspect');upper=(6.,8.,0.,'inspect')
+    surfaces=np.array([[4.,2.,-1.,0.],[2.,7.,-1.,0.],[7.,8.,-1.,0.]])
+    monkeypatch.setattr(core,'inspection_candidates',lambda *a,**k:([local,thin,upper],surfaces,np.zeros(3,dtype=bool),np.ones(3,dtype=bool)))
+    monkeypatch.setattr(core,'frontier_candidates',lambda *a,**k:[])
+    monkeypatch.setattr(core,'mapping_gain',lambda *a,**k:0.)
+    monkeypatch.setattr(core,'surface_weights',lambda *a,**k:np.array([3.,3.,1.]))
+    monkeypatch.setattr(core,'visible_surface_patches',lambda g,s,p,r:np.array([p[:2]==goal[:2] for goal in [local,thin,upper]]))
+    goal,diag=plan_mission_goal(grid,robot,.25,[],[],[],observed_surfaces=np.empty((0,4)),
+        simple_remaining=600.,exploration=dict(positions=[(1.5,2.),(3.,2.),(6.,2.)],local_goals=2))
+    assert goal==upper and diag['region_unvisited_area_m2']>8.

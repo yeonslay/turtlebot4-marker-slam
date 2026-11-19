@@ -1130,3 +1130,17 @@ def test_retried_goal_requires_fresh_safe_route_and_stops_if_blocked(mission):
     clock.now+=5
     node.tick()
     assert node.reason=='navigation_retry_goal_blocked' and not node.blocked
+
+
+@pytest.mark.parametrize('policy,expected',[('simple_global',3),('unvisited_region',0)])
+def test_area_quota_updates_only_when_dispatching_new_exploration_goal(mission,policy,expected):
+    node,_=mission
+    node.cfg['unvisited_region_priority']=True
+    node.exploration_positions=[];node.local_exploration_goals=2
+    node.state='PLANNING';node.route_tail=[]
+    goal=(5.,7.,0.,'inspect')
+    node.plan_future=SimpleNamespace(done=lambda:True,result=lambda:(goal,dict(selection_policy=policy)))
+    node.navigate=lambda target:node.events.append(('navigate',target))
+    node.tick()
+    assert node.events[-1]==('navigate',goal) and node.local_exploration_goals==expected
+    assert len(node.exploration_positions)==1 and not len(node.surface_observations)

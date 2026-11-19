@@ -124,6 +124,7 @@ mission:
     face_revisit_bounded: false
     corridor_forward: true
     simple_exploration: true
+    unvisited_region_priority: true
 recorder:
   ros__parameters:
     output_directory: run

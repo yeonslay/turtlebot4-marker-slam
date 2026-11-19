@@ -1024,7 +1024,7 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
                       object_completion_range=0.,confirmed_box_discount=1.,approach_views=(),observed_surfaces=None,
                       complete_nearby_object=False,global_object_revisit=False,face_revisit=None,object_commitment=None,region_sweep=None,simple_remaining=None,
                       frontier_block_radius=.65,detour_costmap=None,detour_side='either',
-                      allow_detour=True,detour_reference_yaw=None,allow_look=True,corridor_forward=False,attempted_backs=()):
+                      allow_detour=True,detour_reference_yaw=None,allow_look=True,corridor_forward=False,attempted_backs=(),exploration=None):
     visibility = visible_surfaces if observed_surfaces is None else visible_surface_patches
     reachability = grid.reachable(robot[:2],clearance)
     r,c = grid.index(*robot[:2])
@@ -1086,7 +1086,7 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
     if simple_remaining is not None:
         goal,diagnostic = plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
             reachability,standoff,max_range,transit_views,observed_surfaces,
-            mapping_weight,gain_cap,simple_remaining,diagnostic,frontier_block_radius,allow_look,attempted_backs)
+            mapping_weight,gain_cap,simple_remaining,diagnostic,frontier_block_radius,allow_look,attempted_backs,exploration)
         if goal is None and allow_detour and detour_costmap is not None and simple_remaining >= 20.:
             reference_yaw = robot[2] if detour_reference_yaw is None else detour_reference_yaw
             goal = detour_waypoint(grid,detour_costmap,robot,clearance,visited,blocked,
@@ -1518,7 +1518,7 @@ def corridor_waypoint(grid, robot, reachability, visited, blocked, blocked_radiu
 
 def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
                             reachability,standoff,max_range,transit_views,observed_surfaces,
-                            mapping_weight,gain_cap,remaining,diagnostic,frontier_block_radius=.65,allow_look=True,attempted_backs=()):
+                            mapping_weight,gain_cap,remaining,diagnostic,frontier_block_radius=.65,allow_look=True,attempted_backs=(),exploration=None):
     """One global ranking; only actual camera evidence retires surface patches."""
     inspections,surfaces,covered,available=inspection_candidates(
         grid,robot[:2],clearance,inspected,blocked,reachability,standoff,max_range,
@@ -1570,7 +1570,35 @@ def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
         reachable_surface_samples=int(available.sum()),observed_surface_samples=int((covered&available).sum()))
     if not options:
         return None,diagnostic
-    score,goal,gain,visible,distance,cost,wall_views,object_faces,visual_reward,novelty=max(options,key=lambda item:item[0])
+    best = max(options,key=lambda item:item[0])
+    if exploration is not None:
+        # Travel coverage is separate from camera evidence. A visited aisle can
+        # still contain unseen faces, but cannot starve other reachable areas.
+        trail = np.asarray([*exploration['positions'],robot[:2]])
+        points = np.array([item[1][:2] for item in options])
+        separation = np.linalg.norm(points[:,None,:]-trail[None,:,:],axis=2).min(axis=1)
+        unvisited = [item for item,gap in zip(options,separation) if gap >= 2.]
+        diagnostic.update(unvisited_region_candidates=len(unvisited),
+                          local_exploration_goals=exploration['local_goals'])
+        if exploration['local_goals'] >= 2 and unvisited:
+            # Estimate unexplored free floor around each feasible view in O(map
+            # size), so a thin leftover strip cannot repeatedly beat a new room.
+            travelled = np.zeros(grid.cells.shape,dtype=bool)
+            for point in trail:
+                cell = grid.index(*point)
+                if grid.inside(*cell):
+                    travelled[cell] = True
+            gap = ndimage.distance_transform_edt(~travelled)*grid.resolution
+            unseen = reachability[0] & np.isfinite(reachability[1]) & (gap >= 2.)
+            window = max(1,round(4./grid.resolution))
+            area = ndimage.uniform_filter(unseen.astype(float),size=window,mode='constant')*(window*grid.resolution)**2
+            def region_value(item):
+                available_area = float(area[grid.index(*item[1][:2])])
+                return available_area/(1.+.15*item[4]),item[0]
+            best = max(unvisited,key=region_value)
+            diagnostic.update(selection_policy='unvisited_region',
+                              region_unvisited_area_m2=float(area[grid.index(*best[1][:2])]))
+    score,goal,gain,visible,distance,cost,wall_views,object_faces,visual_reward,novelty=best
     diagnostic.update(utility=score,expected_unknown_area_m2=gain,
         expected_new_surface_samples=int(visible.sum()),goal_distance_m=distance,
         estimated_seconds=cost,wall_region_novelty=novelty,wall_views=wall_views,object_faces=object_faces,visual_reward=visual_reward,
