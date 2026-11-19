@@ -53,7 +53,7 @@ class Mission(Node):
                         camera_observation_range=2.2,
                         record_transit_views=False,rgb_candidate_approach=False,frontier_first=False,
                         grounded_surface_coverage=False,rgb_reacquire_view=False,rgb_keep_view=False,rgb_edge_step=False,
-                        complete_nearby_object=False,simple_exploration=False,corridor_forward=False,unvisited_region_priority=False,
+                        complete_nearby_object=False,simple_exploration=False,corridor_forward=False,
                         face_revisit_scheduler=False,face_revisit_age=90.,face_revisit_quota=3,
                         face_revisit_cost_aware=False,face_revisit_bounded=False,
                         object_face_commitment=False,
@@ -161,8 +161,6 @@ class Mission(Node):
         self.inspected = []
         self.attempted_box_backs = []
         self.transit_views = []
-        self.exploration_positions = []
-        self.local_exploration_goals = 0
         self.surface_observations = np.empty((0,4))
         self.face_revisit_state = None
         self.face_revisit_progress_score = 0
@@ -856,11 +854,6 @@ class Mission(Node):
                 self.navigation_retry_at = now+self.cfg['navigation_retry_delay']
                 self.navigation_retry_deadline = now+self.cfg['navigation_retry_wait']
         records = self.registry.records()
-        if self.cfg.get('unvisited_region_priority',False):
-            pose = self.robot_pose()
-            if pose is not None and (not self.exploration_positions or
-                    np.linalg.norm(pose[:2]-self.exploration_positions[-1]) >= .4):
-                self.exploration_positions.append(pose[:2].copy())
         if getattr(self,'rgb_active',None) is not None and self.state in ('NAVIGATE','SCAN'):
             candidate = self.rgb_candidates.get(self.rgb_active)
             recalling = (self.cfg.get('rgb_reacquire_view',False) and self.goal is not None
@@ -1061,11 +1054,6 @@ class Mission(Node):
                         self.plan_diagnostic['rejection_reason']='latest_map_unreachable'
                         return
                 if goal is not None:
-                    if self.cfg.get('unvisited_region_priority',False):
-                        if self.plan_diagnostic.get('selection_policy') == 'unvisited_region':
-                            self.local_exploration_goals = 0
-                        elif self.plan_diagnostic.get('selection_policy') == 'simple_global':
-                            self.local_exploration_goals += 1
                     if self.plan_diagnostic.get('selection_policy') == 'passed_box_look':
                         self.attempted_box_backs.append((*self.plan_diagnostic['box_center'],
                                                          *self.plan_diagnostic['goal_surfaces'][0]))
@@ -1155,9 +1143,7 @@ class Mission(Node):
                                               self.cfg.get('frontier_block_radius',.65),self.detour_costmap,
                                               self.cfg['detour_side'],allow_detour,self.detour_reference_yaw,
                                               self.look_allowed(),self.cfg.get('corridor_forward',False),
-                                              tuple(self.attempted_box_backs),
-                                              dict(positions=tuple(self.exploration_positions),local_goals=self.local_exploration_goals)
-                                              if self.cfg.get('unvisited_region_priority',False) else None)
+                                              tuple(self.attempted_box_backs))
 
     def count_approach(self,goal):
         """Set a target aside after approach_attempt_limit visits in a row that never saw it.
@@ -1232,8 +1218,6 @@ class Mission(Node):
                     rear_turns=getattr(self,'rear_turns',0),
                     navigation_retries=self.navigation_retries,
                     navigation_retry_reason=self.navigation_retry_reason,
-                    local_exploration_goals=self.local_exploration_goals,
-                    exploration_travel_samples=len(self.exploration_positions),
                     last_navigation_result=self.last_navigation_result,
                     readiness=self.health() if self.state == 'READY' else None,
                     stop_confirmed=self.state == 'FINISHED')

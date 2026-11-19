@@ -172,8 +172,6 @@ function renderDiagnostics(data) {
   rows("planning-details", [
     ["경계 / 관측 위치 후보", `${planning.frontier_candidates ?? "—"} / ${planning.surface_candidates ?? "—"}`],
     ["선택 가능한 후보", planning.feasible_candidates],
-    ["미방문 구역 후보", planning.unvisited_region_candidates],
-    ["미방문 구역 우선 이동", planning.selection_policy === "unvisited_region" ? "진행 중" : "—"],
     ["비용 지도로 제외된 셀", planning.nav2_filtered_goal_cells],
     ["시간 부족으로 제외된 후보", planning.out_of_time_candidates],
     ["현재 목표에서 예상하는 새 면", planning.expected_new_surface_samples],

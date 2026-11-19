@@ -30,7 +30,6 @@ IMAGES = {'/api/map.png': ('map_png', 'image/png'), '/api/camera.jpg': ('camera_
 MAP_TOPICS = {'map': 'map', 'global_costmap': 'global_costmap/costmap',
               'local_costmap': 'local_costmap/costmap'}
 PLANNING_FIELDS = ('frontier_candidates', 'surface_candidates', 'feasible_candidates',
-                   'selection_policy', 'unvisited_region_candidates', 'local_exploration_goals', 'region_unvisited_area_m2',
                    'nav2_filtered_goal_cells', 'out_of_time_candidates', 'expected_new_surface_samples',
                    'rejection_reason')
 
