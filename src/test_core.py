@@ -1548,3 +1548,15 @@ def test_corridor_stages_for_downstream_box_view_before_out_of_range():
                                   simple_remaining=600.,corridor_forward=True,
                                   max_range=2.4,transit_views=[robot])
     assert view[3]=='look' and diag['selection_policy']=='passed_box_look'
+
+
+@pytest.mark.parametrize('value,reason',[(99,'nav2_start_occupied'),(100,'nav2_start_occupied'),(-1,'nav2_start_unknown')])
+def test_costmap_start_problem_is_not_reported_as_every_goal_unreachable(value,reason):
+    cells=np.zeros((80,80),dtype=int)
+    grid=Grid(cells,.05,(0.,0.,0.))
+    costmap=Grid(cells.copy(),.05,(0.,0.,0.))
+    robot=np.array([2.,2.,0.])
+    costmap.cells[costmap.index(*robot[:2])]=value
+    goal,diag=plan_mission_goal(grid,robot,.3,[],[],[],simple_remaining=600.,detour_costmap=costmap)
+    assert goal is None and diag['rejection_reason']==reason
+    assert diag['reachable_cells']>100 and 'nav2_filtered_goal_cells' not in diag

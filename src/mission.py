@@ -22,7 +22,7 @@ from tf2_ros import Buffer, TransformListener
 
 from osp_project.core import (Grid, TargetRegistry, plan_mission_goal, rotation,
                               camera_surface_evidence, connected_nav_cells, observed_surface_mask,
-                              marker_detection_range)
+                              marker_detection_range, nav_start_problem)
 
 
 def yaw(q):
@@ -44,6 +44,7 @@ class Mission(Node):
                         duration=600.0,target_count=3,finish_on_all_approached=True,clearance=.30,
                         mission_time_source='steady',
                         health_grace=0.0,marker_size=0.0,
+                        navigation_retry_limit=0,navigation_retry_delay=.75,navigation_retry_wait=5.0,
                         sensor_timeout=2.0,recorder_timeout=2.0,max_sensor_future_offset=0.0,map_timeout=15.0,goal_timeout=50.0,
                         confirmation_hits=5,observation_dwell=2.0,
                         target_association_radius=.35,
@@ -89,6 +90,9 @@ class Mission(Node):
             raise ValueError('duration and target_count must be positive')
         if self.cfg['health_grace'] < 0 or self.cfg['marker_size'] < 0:
             raise ValueError('health_grace and marker_size must be non-negative')
+        if (self.cfg['navigation_retry_limit'] < 0 or self.cfg['navigation_retry_delay'] < 0
+                or self.cfg['navigation_retry_wait'] <= self.cfg['navigation_retry_delay']):
+            raise ValueError('Navigation retries require a non-negative limit/delay and wait > delay')
         if self.cfg['face_revisit_age']<=0 or self.cfg['face_revisit_quota']<1:
             raise ValueError('Face revisit age and quota must be positive')
         if self.cfg['region_size']<=0:
@@ -190,6 +194,8 @@ class Mission(Node):
         self.scan_free_polygon = None
         self.plan_diagnostic = {}
         self.last_navigation_result = None
+        self.navigation_retry_count = self.navigation_retries = 0
+        self.navigation_retry_reason = None
         self.route_tail = []
         self.goal = None
         self.goal_handle = None
@@ -305,12 +311,15 @@ class Mission(Node):
                 old = self.rgb_candidates.get(marker_id)
                 if old is not None and data['stamp']<=old.get('stamp',-math.inf):
                     continue
-                self.rgb_candidates[marker_id] = dict(yaw=angle,time=now,stamp=data['stamp'],
+                consistent = (old is not None and 0 < data['stamp']-old['stamp'] <= 1.5
+                              and abs(math.atan2(math.sin(angle-old['yaw']),math.cos(angle-old['yaw']))) < .2)
+                hits = old.get('hits',1)+1 if consistent else 1
+                self.rgb_candidates[marker_id] = dict(yaw=angle,time=now,stamp=data['stamp'],hits=hits,
                     view=(*data['robot'][:2],data.get('robot_yaw',angle)))
                 resuming = (getattr(self,'rgb_paused',None)==marker_id and self.rgb_steps<8
-                            and self.motion_time()<self.rgb_until)
+                            and self.motion_time()<self.rgb_until and old is not None and old.get('hits',0)>=2)
                 if (self.rgb_active is None and self.state in ('NAVIGATE','SCAN','EXPLORE','OBSERVE')
-                        and (resuming or now-self.rgb_candidate_cooldown.get(marker_id,-math.inf)>30)):
+                        and (resuming or (hits>=2 and now-self.rgb_candidate_cooldown.get(marker_id,-math.inf)>30))):
                     self.rgb_active,self.rgb_paused = marker_id,None
                     self.rgb_end_reason = None
                     if resuming:
@@ -326,7 +335,8 @@ class Mission(Node):
                     else:
                         self.state,self.observe_until = 'OBSERVE',now
                     break
-        novel = [i for i in data['ids'] if i not in confirmed and
+        novel = [i for i in data['ids'] if i not in confirmed
+                 and (not self.cfg.get('rgb_candidate_approach',False) or self.rgb_candidates.get(i,{}).get('hits',0)>=2) and
                  time.monotonic()-self.candidate_cooldown.get(i,-math.inf) > 15]
         if self.cfg.get('grounded_surface_coverage',False):
             self.record_camera_coverage(data,age,novel)
@@ -530,6 +540,10 @@ class Mission(Node):
             return 'nav2_actions_not_ready'
         if self.cfg['detour_costmap_topic'] and now-self.detour_costmap_time > 3.:
             return 'nav2_costmap_missing_or_stale'
+        if self.cfg['detour_costmap_topic']:
+            problem = nav_start_problem(self.detour_costmap, self.robot_pose())
+            if problem:
+                return problem
         if not self.nav.server_is_ready() or not self.spin_action.server_is_ready():
             return 'nav2_actions_not_ready'
         return None
@@ -587,6 +601,8 @@ class Mission(Node):
         handle = future.result()
         if not handle.accepted:
             if self.cfg.get('require_nav2_lifecycle',False) and self.state in ('NAVIGATE','SCAN'):
+                if self.queue_navigation_retry('goal_rejected'):
+                    return
                 self.state = 'EXPLORE'
                 self.last_select = time.monotonic()
                 return
@@ -598,11 +614,29 @@ class Mission(Node):
             self.cancel_action()
 
     def result(self,future):
-        success = future.result().status == GoalStatus.STATUS_SUCCEEDED
+        result = future.result()
+        success = result.status == GoalStatus.STATUS_SUCCEEDED
         self.goal_handle,self.cancel_requested = None,False
-        self.action_done(success)
+        self.action_done(success,getattr(result.result,'error_code',0),getattr(result.result,'error_msg',''))
 
-    def action_done(self,success):
+    def queue_navigation_retry(self,reason):
+        limit = self.cfg.get('navigation_retry_limit',0)
+        if not limit or self.goal is None or self.action_kind != 'navigate':
+            return False
+        if self.navigation_retry_count >= limit:
+            self.finish('navigation_retry_exhausted')
+            return True
+        self.navigation_retry_count += 1
+        self.navigation_retries += 1
+        self.navigation_retry_reason = reason
+        now = time.monotonic()
+        self.navigation_retry_at = now+self.cfg['navigation_retry_delay']
+        self.navigation_retry_deadline = now+self.cfg['navigation_retry_wait']
+        self.state = 'NAV_WAIT'
+        self.zero_velocity()
+        return True
+
+    def action_done(self,success,error_code=None,error_msg=''):
         if self.state in ('FINISHING','FINISHED'):
             return
         if self.state == 'CANCELING':
@@ -616,11 +650,23 @@ class Mission(Node):
             starting_rgb = self.state=='OBSERVE' and getattr(self,'rgb_active',None) is not None
             self.observe_until = time.monotonic()+(0. if starting_rgb else self.cfg['observation_dwell'])
             return
+        # Nav2 uses 102/202 for controller/planner TF failures. Older servers
+        # sometimes return UNKNOWN/NONE on an aborted action. Retry those once
+        # the same goal is reachable again, with a fixed per-goal retry budget.
+        if error_code is not None and self.action_kind == 'navigate':
+            self.last_navigation_result = dict(nav2_succeeded=bool(success),error_code=int(error_code),
+                                               error_msg=error_msg,accepted=bool(success))
+        transient = error_code in (0,100,102,200,202) or any(
+            word in error_msg.lower() for word in ('transform','extrapolat'))
+        if not success and transient and self.queue_navigation_retry('nav2_error_'+str(error_code)):
+            return
         tolerance = self.cfg.get('nav_goal_position_tolerance',0.0)
         if self.action_kind == 'navigate' and self.goal is not None and tolerance > 0:
             pose = self.robot_pose()
             error = None if pose is None else float(np.linalg.norm(np.asarray(self.goal[:2])-pose[:2]))
             self.last_navigation_result = dict(nav2_succeeded=bool(success),position_error_m=error)
+            if error_code is not None:
+                self.last_navigation_result.update(error_code=int(error_code),error_msg=error_msg)
             # Nav2 checked the same tolerance a moment earlier; a pose update of a
             # centimetre between its verdict and this one must not void the arrival.
             tolerance = max(tolerance,self.cfg.get('settled_arrival_radius',0.))
@@ -678,12 +724,15 @@ class Mission(Node):
         goal.time_allowance.sec = 40
         self.send_action(self.spin_action,goal,'spin')
 
-    def navigate(self,goal,align=True):
+    def navigate(self,goal,align=True,retry=False):
         pose = self.robot_pose()
         if pose is None:
             # Called from action callbacks as well, where health() has not run.
             self.state,self.last_select = 'EXPLORE',time.monotonic()
             return
+        if not retry:
+            self.navigation_retry_count = 0
+            self.navigation_retry_reason = None
         self.goal,self.state = goal,'NAVIGATE'
         if goal[3] == 'look':
             self.face_goal()
@@ -790,13 +839,20 @@ class Mission(Node):
                 self.health_pauses = getattr(self,'health_pauses',0)+1
             self.health_problem = problem
             if self.pending or self.goal_handle is not None:
-                self.state,self.cancel_next = 'CANCELING','EXPLORE'
+                if self.state != 'CANCELING':
+                    resume = self.queue_navigation_retry('sensor:'+problem)
+                    if self.state == 'FINISHING':
+                        return
+                    self.state,self.cancel_next = 'CANCELING','NAV_WAIT' if resume else 'EXPLORE'
                 self.cancel_action()
             self.zero_velocity()
             return
         if getattr(self,'health_problem_since',None) is not None:
             self.health_problem_since,self.health_problem = None,None
             self.last_select = now
+            if self.state == 'NAV_WAIT':
+                self.navigation_retry_at = now+self.cfg['navigation_retry_delay']
+                self.navigation_retry_deadline = now+self.cfg['navigation_retry_wait']
         records = self.registry.records()
         if getattr(self,'rgb_active',None) is not None and self.state in ('NAVIGATE','SCAN'):
             candidate = self.rgb_candidates.get(self.rgb_active)
@@ -815,6 +871,16 @@ class Mission(Node):
         approached = sum(record['confirmed'] and record['approached'] for record in records)
         if self.cfg['finish_on_all_approached'] and approached>=self.cfg['target_count']:
             self.finish('targets_complete')
+            return
+        if self.state == 'NAV_WAIT':
+            self.zero_velocity()
+            if now < self.navigation_retry_at or self.pending or self.goal_handle is not None:
+                return
+            pose = self.robot_pose()
+            if pose is not None and self.nav2_can_reach(pose,self.goal):
+                self.navigate(self.goal,align=False,retry=True)
+            elif now >= self.navigation_retry_deadline:
+                self.finish('navigation_retry_goal_blocked')
             return
         stationary_timeout = self.cfg['stationary_goal_timeout']
         navigating = self.state=='NAVIGATE' and self.goal_handle is not None and self.action_kind=='navigate'
@@ -1004,7 +1070,9 @@ class Mission(Node):
                         # Places remain but none fits in the time left: that is the
                         # clock running out, not a blocked robot.
                         late = self.plan_diagnostic.get('out_of_time_candidates',0)
-                        self.finish('time_limit' if late else 'no_safe_route')
+                        problem = self.plan_diagnostic.get('rejection_reason','')
+                        self.finish(problem if problem.startswith('nav2_start_') else
+                                    'time_limit' if late else 'no_safe_route')
                 elif not self.visited or now-self.visited[-1][1] > 20:
                     self.begin_spin()
             return
@@ -1148,6 +1216,8 @@ class Mission(Node):
                     deferred_targets=sorted(getattr(self,'deferred_targets',())),
                     settled_arrivals=getattr(self,'settled_arrivals',0),
                     rear_turns=getattr(self,'rear_turns',0),
+                    navigation_retries=self.navigation_retries,
+                    navigation_retry_reason=self.navigation_retry_reason,
                     last_navigation_result=self.last_navigation_result,
                     readiness=self.health() if self.state == 'READY' else None,
                     stop_confirmed=self.state == 'FINISHED')

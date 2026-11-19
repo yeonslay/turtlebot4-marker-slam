@@ -43,7 +43,7 @@ def has_white_margin(image,polygon,min_edge=MARKER_MIN_EDGE_PX):
 
 
 def read_marker_candidates(image, detect, retry_upscaled):
-    """Return all decoded bearings and separately qualified position candidates."""
+    """Require a paper margin for bearing candidates and a larger quad for positions."""
     def decode(frame, scale):
         corners, ids, _ = detect(frame)
         if ids is None:
@@ -61,7 +61,7 @@ def read_marker_candidates(image, detect, retry_upscaled):
             bearings.setdefault(i, p)
         qualified = [(i, p) for i, p in decoded if has_white_margin(image, p, min_edge=8)]
         bearings.update(qualified)
-    return list(bearings.items()), [(i, p) for i, p in qualified if has_white_margin(image, p)]
+    return [(i,p) for i,p in bearings.items() if has_white_margin(image,p,min_edge=8)], [(i,p) for i,p in qualified if has_white_margin(image,p)]
 
 
 class Perception(Node):

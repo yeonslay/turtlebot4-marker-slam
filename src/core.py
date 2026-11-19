@@ -515,6 +515,17 @@ def nav_traversable(costmap):
     return (costmap.cells >= 0) & (costmap.cells < 99)
 
 
+def nav_start_problem(costmap, robot):
+    cell = costmap.index(*robot[:2])
+    if not costmap.inside(*cell):
+        return 'nav2_start_outside_map'
+    if costmap.cells[cell] < 0:
+        return 'nav2_start_unknown'
+    if costmap.cells[cell] >= 99:
+        return 'nav2_start_occupied'
+    return None
+
+
 def connected_nav_cells(costmap, robot):
     start = costmap.index(*robot[:2])
     traversable = nav_traversable(costmap)
@@ -1020,6 +1031,10 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
     diagnostic = dict(reachable_cells=int(np.isfinite(reachability[1]).sum()),
         start_meets_clearance=bool(reachability[0][r,c]) if grid.inside(r,c) else False)
     if simple_remaining is not None and detour_costmap is not None:
+        problem = nav_start_problem(detour_costmap, robot)
+        if problem:
+            diagnostic['rejection_reason'] = problem
+            return None, diagnostic
         slam_goals = np.count_nonzero(reachability[0] & np.isfinite(reachability[1]))
         reachability = nav_goal_reachability(grid,detour_costmap,robot,reachability)
         diagnostic['nav2_reachable_goal_cells'] = int(reachability[0].sum())

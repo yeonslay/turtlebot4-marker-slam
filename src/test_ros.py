@@ -85,13 +85,13 @@ def test_marker_margin_preserves_unknown_ids_and_rejects_scene_edges(marker_id):
     assert not has_white_margin(np.full((110,110),120,dtype=np.uint8),polygon)
 
 
-def test_rgb_bearings_accept_small_and_unbordered_decodes_without_position_candidates():
+def test_rgb_bearings_reject_small_and_unbordered_scene_decodes():
     image=np.full((96,96),120,dtype=np.uint8)
     small=np.float32([[[5,5],[11,5],[11,11],[5,11]]])
     no_margin=np.float32([[[20,20],[50,20],[50,50],[20,50]]])
     detect=lambda frame:([small,no_margin],np.array([[7],[15]]),[])
     bearings,positions=read_marker_candidates(image,detect,False)
-    assert [marker_id for marker_id,_ in bearings]==[7,15]
+    assert not bearings
     assert not positions
 
 
@@ -223,3 +223,50 @@ def test_actual_perception_with_ros_images_scan_and_tf(delayed_tf):
     assert observations[-1]['id'] == 7
     assert observations[-1]['point'][:2] == pytest.approx([.6,0.],abs=.04)
     assert observations[-1]['size'] == pytest.approx(.3,abs=.03)
+
+
+def test_hardware_nav2_waits_for_delayed_tf_without_changing_obstacle_settings():
+    import copy
+    import importlib.util
+    from pathlib import Path
+    from ament_index_python.packages import get_package_share_directory
+    import yaml
+    spec=importlib.util.spec_from_file_location('mission_launch',Path(__file__).parents[1]/'resources/mission.launch.py')
+    launch=importlib.util.module_from_spec(spec);spec.loader.exec_module(launch)
+    nav=yaml.safe_load((Path(get_package_share_directory('turtlebot4_navigation'))/'config/nav2.yaml').read_text())
+    original=copy.deepcopy(nav)
+    timeout=yaml.safe_load((Path(__file__).parents[1]/'resources/mission_r32_hardware.yaml').read_text())['navigation_tuning']['ros__parameters']['transform_wait_timeout']
+    launch.configure_transform_wait(nav,timeout)
+    assert nav['controller_server']['ros__parameters']['FollowPath']['transform_tolerance']==.5
+    assert nav['collision_monitor']['ros__parameters']['transform_tolerance']==.5
+    assert nav['collision_monitor']['ros__parameters']['source_timeout']==original['collision_monitor']['ros__parameters']['source_timeout']
+    for name in ('local_costmap','global_costmap'):
+        for key in ('footprint','inflation_layer','plugins'):
+            assert nav[name][name]['ros__parameters'][key]==original[name][name]['ros__parameters'][key]
+    with pytest.raises(ValueError):launch.configure_transform_wait(nav,2.)
+
+
+def test_tf_wait_receives_requested_time_instead_of_reusing_old_pose():
+    import threading
+    rclpy.init()
+    timer=None
+    try:
+        buffer=Buffer()
+        old=TransformStamped()
+        old.header.frame_id='map';old.child_frame_id='odom'
+        old.header.stamp=Time(seconds=100).to_msg()
+        old.transform.rotation.w=1.
+        buffer.set_transform(old,'recorded_delay_test')
+        new=TransformStamped()
+        new.header.frame_id='map';new.child_frame_id='odom'
+        new.header.stamp=Time(seconds=101).to_msg()
+        new.transform.rotation.w=1.;new.transform.translation.x=.1
+        timer=threading.Timer(.3,lambda:buffer.set_transform(new,'recorded_delay_test'))
+        timer.start()
+        query=Time(seconds=101)
+        assert not buffer.can_transform('map','odom',query,timeout=Duration(seconds=.1))
+        result=buffer.lookup_transform('map','odom',query,timeout=Duration(seconds=.5))
+        assert result.header.stamp.sec==101 and result.transform.translation.x==pytest.approx(.1)
+    finally:
+        if timer is not None:timer.join()
+        rclpy.shutdown()

@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from core import (TargetRegistry,Grid,camera_surface_evidence,connected_nav_cells,observed_surface_mask,
-                  marker_detection_range)
+                  marker_detection_range,nav_start_problem)
 
 
 @pytest.fixture
@@ -23,6 +23,7 @@ def mission():
     namespace = dict(Node=object,np=np,json=json,math=math,time=SimpleNamespace(monotonic=lambda:clock.now),
         camera_surface_evidence=camera_surface_evidence,connected_nav_cells=connected_nav_cells,
         observed_surface_mask=observed_surface_mask,marker_detection_range=marker_detection_range,
+        nav_start_problem=nav_start_problem,GoalStatus=SimpleNamespace(STATUS_SUCCEEDED=4),
         Spin=SimpleNamespace(Goal=lambda:SimpleNamespace(target_yaw=0.,time_allowance=SimpleNamespace(sec=0))))
     exec(compile(ast.Module(body=[definition],type_ignores=[]),'mission.py','exec'),namespace)
     node = namespace['Mission'].__new__(namespace['Mission'])
@@ -59,6 +60,8 @@ def mission():
     node.stationary_goal_cancellations = 0
     node.goal = (1.,2.,0.,'frontier')
     node.last_select = 0.
+    node.navigation_retry_count=node.navigation_retries=0
+    node.navigation_retry_reason=None
     node.cancel_next = 'OBSERVE'
     node.events = []
     node.zero_velocity = lambda:node.events.append('zero')
@@ -599,14 +602,17 @@ def test_rgb_bearing_does_not_drive_into_unknown_or_use_stale_candidate(mission)
     assert not node.approach_rgb_candidate(clock.now+4.)
 
 
-def test_first_rgb_bearing_starts_approach_without_inventing_position(mission):
+def test_two_rgb_bearings_start_approach_without_inventing_position(mission):
     node,clock = mission
     node.cfg['rgb_candidate_approach']=True
     node.rgb_candidates={}
     node.rgb_active=None
     node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
     payload=dict(frame='map',robot=[0.,0.,0.],robot_yaw=0.,ids=[],detections=[],
-                 bearings=[dict(id=7,yaw=.1)],stamp=100.)
+                 bearings=[dict(id=7,yaw=.1)],stamp=99.8)
+    node.on_observations(SimpleNamespace(data=json.dumps(payload)))
+    assert node.state=='NAVIGATE' and node.rgb_active is None and 'cancel' not in node.events
+    payload['stamp']=99.9;clock.now=100.1
     node.on_observations(SimpleNamespace(data=json.dumps(payload)))
     assert node.state=='CANCELING' and node.rgb_active==7
     assert 'cancel' in node.events and not node.registry.records()
@@ -620,6 +626,9 @@ def test_first_metric_candidate_shares_the_rgb_retry_cooldown(mission):
     node.rgb_candidates={};node.rgb_active=None
     payload=dict(frame='map',robot=[0.,0.,0.],robot_yaw=0.,ids=[7],detections=[],
                  bearings=[dict(id=7,yaw=.4)],stamp=99.6)
+    node.on_observations(SimpleNamespace(data=json.dumps(payload)))
+    assert node.rgb_active is None and node.state=='NAVIGATE'
+    payload['stamp']=99.8
     node.on_observations(SimpleNamespace(data=json.dumps(payload)))
     assert node.rgb_active==7 and node.state=='OBSERVE'
     assert node.rgb_candidate_cooldown[7]==clock.now
@@ -651,7 +660,7 @@ def test_stale_rgb_restarts_on_fresh_same_id_with_original_budget(mission,remain
     node.cfg['rgb_candidate_approach']=True
     node.rgb_active,node.rgb_steps,node.rgb_until=15,4,clock.now+remaining
     node.rgb_resumptions=0
-    node.rgb_candidates={15:dict(yaw=.1,time=96.,stamp=99.)}
+    node.rgb_candidates={15:dict(yaw=.1,time=96.,stamp=99.,hits=2)}
     node.rgb_candidate_cooldown={15:90.,32:90.}
     node.end_rgb_approach('stale')
     node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
@@ -1048,3 +1057,76 @@ def test_running_out_of_time_is_not_reported_as_no_route(mission,late,reason):
     node.plan_future=SimpleNamespace(done=lambda:True,result=lambda:(None,dict(out_of_time_candidates=late)))
     node.tick()
     assert node.state=='FINISHING' and node.reason==reason
+
+
+@pytest.mark.parametrize('code',[0,100,102,200,202])
+def test_nav2_transient_result_retains_goal_and_retries_with_limit(mission,code):
+    node,clock=mission
+    node.cfg.update(navigation_retry_limit=2,navigation_retry_delay=.75,navigation_retry_wait=5.)
+    goal=node.goal
+    node.nav2_can_reach=lambda pose,target:True
+    node.navigate=lambda target,**kwargs:node.events.append(('retry',target,kwargs))
+    result=SimpleNamespace(status=6,result=SimpleNamespace(error_code=code,error_msg=''))
+    future=SimpleNamespace(result=lambda:result)
+    for attempt in range(2):
+        node.state='NAVIGATE'
+        node.result(future)
+        assert node.state=='NAV_WAIT' and node.goal==goal and not node.blocked
+        assert node.last_navigation_result['error_code']==code
+        clock.now+=.5
+        node.tick()
+        assert not any(isinstance(e,tuple) for e in node.events)
+        clock.now+=.5
+        node.tick()
+        assert node.events[-1]==('retry',goal,dict(align=False,retry=True))
+        node.events.clear()
+    node.state='NAVIGATE'
+    node.result(future)
+    assert node.state=='FINISHING' and node.reason=='navigation_retry_exhausted'
+    assert node.navigation_retries==2 and not node.blocked
+
+
+def test_real_no_path_result_selects_an_alternative(mission):
+    node,_=mission
+    node.cfg.update(navigation_retry_limit=2,navigation_retry_delay=.75,navigation_retry_wait=5.)
+    node.action_done(False,208,'No valid path')
+    assert node.state=='EXPLORE' and node.blocked[0][0]==node.goal[:2]
+    assert node.navigation_retries==0
+
+
+def test_sensor_pause_preserves_navigation_goal_until_cancel_ack(mission):
+    node,clock=mission
+    node.cfg.update(health_grace=10.,navigation_retry_limit=2,navigation_retry_delay=.75,navigation_retry_wait=5.)
+    goal=node.goal
+    node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    node.health=lambda:'scan_missing_or_stale'
+    node.tick()
+    assert node.state=='CANCELING' and node.cancel_next=='NAV_WAIT'
+    node.tick()
+    assert node.cancel_next=='NAV_WAIT' and node.navigation_retries==1
+    node.goal_handle=None
+    node.action_done(False)
+    assert node.state=='NAV_WAIT' and node.goal==goal and not node.blocked
+    node.health=lambda:None
+    node.nav2_can_reach=lambda pose,target:True
+    node.navigate=lambda target,**kwargs:node.events.append(('retry',target))
+    clock.now+=2
+    node.tick()
+    assert node.state=='NAV_WAIT'
+    clock.now+=1
+    node.tick()
+    assert node.events[-1]==('retry',goal)
+
+
+def test_retried_goal_requires_fresh_safe_route_and_stops_if_blocked(mission):
+    node,clock=mission
+    node.cfg.update(navigation_retry_limit=2,navigation_retry_delay=.75,navigation_retry_wait=5.)
+    node.action_done(False,102,'TF error')
+    node.nav2_can_reach=lambda pose,target:False
+    node.navigate=lambda *args,**kwargs:pytest.fail('blocked retry must not move')
+    clock.now+=1
+    node.tick()
+    assert node.state=='NAV_WAIT'
+    clock.now+=5
+    node.tick()
+    assert node.reason=='navigation_retry_goal_blocked' and not node.blocked

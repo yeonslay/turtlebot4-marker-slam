@@ -17,6 +17,19 @@ from osp_project.experiments import SIMULATION_MISSION_OVERRIDES
 NUMERIC_ENV = {'OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'1'}
 
 
+def configure_transform_wait(nav, timeout):
+    """Wait for delayed TF samples at the requested time in Nav2 consumers."""
+    if not 0 < timeout <= .5:
+        raise ValueError('transform_wait_timeout must be in (0, 0.5]')
+    nav['controller_server']['ros__parameters']['FollowPath']['transform_tolerance'] = timeout
+    for name in ('bt_navigator','behavior_server','collision_monitor'):
+        nav[name]['ros__parameters']['transform_tolerance'] = timeout
+    # Loaded laptops can take longer than the vendor's 20 ms to acknowledge a goal.
+    nav['bt_navigator']['ros__parameters']['default_server_timeout'] = 100
+    for name in ('local_costmap','global_costmap'):
+        nav[name][name]['ros__parameters']['transform_tolerance'] = timeout
+
+
 def add_depth_obstacles(nav,topic):
     # The depth layer can clear its own observations without clearing LiDAR marks.
     for name in ('local_costmap','global_costmap'):
@@ -54,6 +67,8 @@ def launch_setup(context):
         raise ValueError('Navigation test limits: 0 < linear <= 0.30, 0 < angular <= 0.8')
     # Keep vendor files untouched; save the exact effective config with experiment data.
     nav = yaml.safe_load((vendor/'config'/'nav2.yaml').read_text())
+    if 'transform_wait_timeout' in tuning:
+        configure_transform_wait(nav,float(tuning['transform_wait_timeout']))
     controller = nav['controller_server']['ros__parameters']['FollowPath']
     # MPPI is numerical trajectory optimization, not a learned model.
     controller.update(vx_max=vx,vx_min=0.0,wz_max=wz,visualize=False)

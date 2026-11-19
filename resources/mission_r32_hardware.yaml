@@ -45,6 +45,9 @@ mission:
     sensor_timeout: 2.0
     # Hold still, instead of ending the trial, while a sensor stream is briefly stale.
     health_grace: 10.0
+    navigation_retry_limit: 2
+    navigation_retry_delay: 0.75
+    navigation_retry_wait: 5.0
     # Edge length of the printed black square in metres. When set, observation
     # range and standoff are capped to where this camera can still measure it.
     # 0 keeps the simulation-tuned values below; run script/preflight.py first.
@@ -128,6 +131,7 @@ recorder:
     record_drive_evidence: true
 navigation_tuning:
   ros__parameters:
+    transform_wait_timeout: 0.5
     max_linear_speed: 0.25
     max_angular_speed: 0.65
     # MPPI starts turning to the goal heading this close to the goal (vendor
