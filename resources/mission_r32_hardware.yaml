@@ -132,10 +132,16 @@ recorder:
     record_drive_evidence: true
 navigation_tuning:
   ros__parameters:
+    live_costmap_clearing: true
     transform_wait_timeout: 0.5
     inflation_radius: 0.35
-    max_linear_speed: 0.25
-    max_angular_speed: 0.65
+    max_linear_speed: 0.306
+    max_angular_speed: 0.85
+    max_linear_acceleration: 3.0
+    max_linear_deceleration: 3.0
+    max_angular_acceleration: 4.0
+    spin_max_angular_speed: 0.80
+    spin_angular_acceleration: 1.0
     # MPPI starts turning to the goal heading this close to the goal (vendor
     # 0.5 m). Keep it below mission.settled_arrival_radius.
     goal_heading_engage_distance: 0.25

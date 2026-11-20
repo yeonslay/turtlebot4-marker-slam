@@ -13,9 +13,54 @@ from launch_ros.parameter_descriptions import ParameterValue
 import yaml
 
 from osp_project.experiments import SIMULATION_MISSION_OVERRIDES
+from osp_project.navigation_map import MAP_TOPIC
 
 
 NUMERIC_ENV = {'OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'1'}
+
+
+def configure_motion_limits(nav, tuning):
+    """Apply matching controller/smoother limits and independent Spin limits."""
+    vx = float(tuning.get('max_linear_speed', .20))
+    wz = float(tuning.get('max_angular_speed', .55))
+    # Keep the linear command within the Create 3's 0.306 m/s safety limit.
+    if not 0 < vx <= .306 or not 0 < wz <= .85:
+        raise ValueError('Navigation test limits: 0 < linear <= 0.306, 0 < angular <= 0.85')
+    acceleration = {}
+    for key in ('max_linear_acceleration', 'max_linear_deceleration', 'max_angular_acceleration'):
+        if key in tuning:
+            value = float(tuning[key])
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f'{key} must be finite and positive')
+            acceleration[key] = value
+    spin_speed = float(tuning.get('spin_max_angular_speed', min(wz, .6)))
+    spin_accel = float(tuning.get('spin_angular_acceleration', .8))
+    if not 0 < spin_speed <= wz:
+        raise ValueError('spin_max_angular_speed must be positive and <= max_angular_speed')
+    if not math.isfinite(spin_accel) or spin_accel <= 0:
+        raise ValueError('spin_angular_acceleration must be finite and positive')
+    controller = nav['controller_server']['ros__parameters']['FollowPath']
+    controller.update(vx_max=vx, vx_min=0.0, wz_max=wz, visualize=False)
+    for key, target, sign in (
+            ('max_linear_acceleration', 'ax_max', 1.),
+            ('max_linear_deceleration', 'ax_min', -1.),
+            ('max_angular_acceleration', 'az_max', 1.)):
+        if key in acceleration:
+            controller[target] = sign*acceleration[key]
+    behavior = nav['behavior_server']['ros__parameters']
+    behavior.update(max_rotational_vel=spin_speed, min_rotational_vel=min(.15, spin_speed),
+                    rotational_acc_lim=spin_accel)
+    if 'velocity_smoother' in nav:
+        smooth = nav['velocity_smoother']['ros__parameters']
+        smooth.update(max_velocity=[vx, 0., wz], min_velocity=[0., 0., -wz])
+        for key, field, axis, sign in (
+                ('max_linear_acceleration', 'max_accel', 0, 1.),
+                ('max_linear_deceleration', 'max_decel', 0, -1.),
+                ('max_angular_acceleration', 'max_accel', 2, 1.),
+                ('max_angular_acceleration', 'max_decel', 2, -1.)):
+            if key in acceleration:
+                smooth[field] = list(smooth[field])
+                smooth[field][axis] = sign*acceleration[key]
 
 
 def configure_transform_wait(nav, timeout):
@@ -63,16 +108,18 @@ def launch_setup(context):
         mission.update(SIMULATION_MISSION_OVERRIDES)
         config_text = yaml.safe_dump(settings,sort_keys=False)
     tuning = settings.get('navigation_tuning',{}).get('ros__parameters',{})
-    vx,wz = tuning.get('max_linear_speed',.20),tuning.get('max_angular_speed',.55)
-    if not 0<vx<=.30 or not 0<wz<=.8:
-        raise ValueError('Navigation test limits: 0 < linear <= 0.30, 0 < angular <= 0.8')
+    live_clearing = tuning.get('live_costmap_clearing', False)
+    source_map_topic = mission.get('map_topic', '/map')
+    if live_clearing:
+        mission['map_topic'] = MAP_TOPIC
+        config_text = yaml.safe_dump(settings, sort_keys=False)
     # Keep vendor files untouched; save the exact effective config with experiment data.
     nav = yaml.safe_load((vendor/'config'/'nav2.yaml').read_text())
+    configure_motion_limits(nav,tuning)
     if 'transform_wait_timeout' in tuning:
         configure_transform_wait(nav,float(tuning['transform_wait_timeout']))
     controller = nav['controller_server']['ros__parameters']['FollowPath']
     # MPPI is numerical trajectory optimization, not a learned model.
-    controller.update(vx_max=vx,vx_min=0.0,wz_max=wz,visualize=False)
     engage = tuning.get('goal_heading_engage_distance',0.)
     if engage:
         if not 0<engage<=.5:
@@ -111,11 +158,10 @@ def launch_setup(context):
     for name in ('local_costmap','global_costmap'):
         params = nav[name][name]['ros__parameters']
         params['inflation_layer']['inflation_radius'] = inflation_radius
-    behavior = nav['behavior_server']['ros__parameters']
-    behavior.update(max_rotational_vel=min(wz,.6),min_rotational_vel=.15,rotational_acc_lim=.8)
-    if 'velocity_smoother' in nav:
-        smooth = nav['velocity_smoother']['ros__parameters']
-        smooth.update(max_velocity=[vx,0.0,wz],min_velocity=[0.0,0.0,-wz])
+        if live_clearing:
+            params['static_layer']['map_topic'] = MAP_TOPIC
+            laser_layer = 'voxel_layer' if name == 'local_costmap' else 'obstacle_layer'
+            params[laser_layer]['scan']['inf_is_valid'] = True
     generated_nav = output/'effective_nav2.yaml'
     generated_nav.write_text(yaml.safe_dump(nav),encoding='utf-8')
     slam = yaml.safe_load((vendor/'config/slam.yaml').read_text())
@@ -149,6 +195,12 @@ def launch_setup(context):
         nodes.append(Node(package='osp_project',executable='depth_obstacles',name='depth_obstacles',
                           output='screen',parameters=[config,use_sim,{'cloud_topic':depth_topic}],
                           additional_env=NUMERIC_ENV))
+    if live_clearing:
+        nodes.append(Node(package='osp_project', executable='navigation_map', output='screen',
+            parameters=[use_sim, {'source_map_topic': source_map_topic,
+                'scan_topic': mission.get('scan_topic', '/scan'),
+                'max_sensor_future_offset': float(mission.get('max_sensor_future_offset', 0.))}],
+            condition=IfCondition(LaunchConfiguration('bringup')), additional_env=NUMERIC_ENV))
     return nodes
 
 

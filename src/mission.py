@@ -41,7 +41,7 @@ class Mission(Node):
         defaults = dict(map_frame='map',base_frame='base_link',odom_frame='odom',
                         map_topic='/map',scan_topic='/scan',odom_topic='/odom',
                         cmd_vel_topic='/cmd_vel',stamped_cmd_vel=True,
-                        duration=600.0,target_count=3,finish_on_all_approached=True,clearance=.30,
+                        duration=600.0,time_limit_enabled=True,target_count=3,finish_on_all_approached=True,clearance=.30,
                         mission_time_source='steady',
                         health_grace=0.0,marker_size=0.0,
                         navigation_retry_limit=0,navigation_retry_delay=.75,navigation_retry_wait=5.0,
@@ -569,7 +569,10 @@ class Mission(Node):
         self.run_id = time.strftime('%Y%m%d_%H%M%S')+'_'+str(time.time_ns())[-6:]
         self.state,self.reason = 'EXPLORE','running'
         self.publish_status()
-        response.success,response.message = True,f"Started {self.cfg['duration']:g}-second autonomous mission."
+        response.success = True
+        response.message = (f"Started {self.cfg['duration']:g}-second autonomous mission."
+                            if self.cfg.get('time_limit_enabled',True)
+                            else 'Started autonomous mission without a time limit.')
         return response
 
     def stop(self,request,response):
@@ -821,7 +824,7 @@ class Mission(Node):
             elif now-self.stopped_since > 1.0:
                 self.state = 'FINISHED'
             return
-        if self.mission_elapsed() >= self.cfg['duration']:
+        if self.mission_remaining() <= 0:
             self.finish('time_limit')
             return
         problem = self.health()
@@ -1097,19 +1100,19 @@ class Mission(Node):
         sweep = None
         if self.cfg.get('region_sweep',False):
             elapsed=self.mission_elapsed()
-            sweep=dict(state=self.region_sweep_state,now=elapsed,remaining=self.cfg['duration']-elapsed,
+            sweep=dict(state=self.region_sweep_state,now=elapsed,remaining=self.mission_remaining(),
                        size=self.cfg['region_size'],object_priority=self.cfg['region_object_priority'],
                        refresh_faces=self.cfg['region_refresh_faces'],face_budget=self.cfg['region_face_budget'])
         if self.cfg.get('object_face_commitment',False):
             elapsed=self.mission_elapsed()
-            commitment=dict(state=self.object_commitment_state,now=elapsed,remaining=self.cfg['duration']-elapsed)
+            commitment=dict(state=self.object_commitment_state,now=elapsed,remaining=self.mission_remaining())
         if self.cfg.get('face_revisit_scheduler',False):
             elapsed=self.mission_elapsed()
             score=sum(int(r['confirmed'])+int(r['confirmed'] and r['approached']) for r in records)
             if score!=self.face_revisit_progress_score:
                 self.face_revisit_progress_score=score
                 self.face_revisit_progress_time=elapsed
-            revisit=dict(state=self.face_revisit_state,now=elapsed,remaining=self.cfg['duration']-elapsed,
+            revisit=dict(state=self.face_revisit_state,now=elapsed,remaining=self.mission_remaining(),
                          age=self.cfg['face_revisit_age'],quota=self.cfg['face_revisit_quota'],
                          cost_aware=self.cfg.get('face_revisit_cost_aware',False),
                          bounded=self.cfg['face_revisit_bounded'],progress_age=elapsed-self.face_revisit_progress_time)
@@ -1139,7 +1142,7 @@ class Mission(Node):
                                               self.surface_observations.copy() if self.cfg.get('grounded_surface_coverage',False) else None,
                                               self.cfg.get('complete_nearby_object',False),
                                               self.cfg.get('global_object_revisit',False),revisit,commitment,sweep,
-                                              self.cfg['duration']-self.mission_elapsed() if self.cfg.get('simple_exploration',False) else None,
+                                              self.mission_remaining() if self.cfg.get('simple_exploration',False) else None,
                                               self.cfg.get('frontier_block_radius',.65),self.detour_costmap,
                                               self.cfg['detour_side'],allow_detour,self.detour_reference_yaw,
                                               self.look_allowed(),self.cfg.get('corridor_forward',False),
@@ -1185,13 +1188,22 @@ class Mission(Node):
             return max(0.,end-self.started_ros)
         return max(0.,(getattr(self,'ended',None) or time.monotonic())-self.started)
 
+    def mission_remaining(self):
+        # Keep planning budgets unlimited too; merely skipping the deadline
+        # would still reject every route after the original duration elapsed.
+        if not self.cfg.get('time_limit_enabled',True):
+            return math.inf
+        return max(0.,self.cfg['duration']-self.mission_elapsed())
+
     def publish_status(self):
         elapsed = self.mission_elapsed()
         wall_elapsed = 0.0 if self.started is None else (self.ended or time.monotonic())-self.started
         data = dict(run_id=self.run_id,state=self.state,reason=self.reason,
                     near_goal_recoveries=self.near_goal_recoveries,
                     stationary_goal_cancellations=self.stationary_goal_cancellations,
-                    elapsed=elapsed,remaining=max(0,self.cfg['duration']-elapsed),
+                    elapsed=elapsed,
+                    remaining=self.mission_remaining() if self.cfg.get('time_limit_enabled',True) else None,
+                    time_limit_enabled=self.cfg.get('time_limit_enabled',True),
                     elapsed_wall=wall_elapsed,time_source=self.cfg.get('mission_time_source','steady'),
                     targets=self.registry.records(),
                     goal=None if self.goal is None else dict(x=float(self.goal[0]),y=float(self.goal[1]),

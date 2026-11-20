@@ -213,7 +213,7 @@ function render(data) {
   byId("mission-state").textContent = mission.label || "수신 대기";
   byId("mission-state").className = statusStale ? "bad" : mission.kind || "";
   byId("mission-detail").textContent = [mission.detail, seconds(ages.mission_status)].filter(Boolean).join(" · ");
-  byId("clock").textContent = `${timeLabel(status.elapsed)} / ${timeLabel(status.remaining)}`;
+  byId("clock").textContent = `${timeLabel(status.elapsed)} / ${status.time_limit_enabled === false ? "제한 없음" : timeLabel(status.remaining)}`;
   byId("clock-detail").textContent = status.elapsed == null ? "미션 시작 전" : status.time_source === "ros" ? "시뮬레이션 시간" : "실제 경과 시간";
   byId("collision-state").textContent = collision?.action || "이벤트 대기";
   byId("collision-state").className = collision?.action === "STOP" ? "bad" : collision?.action_type > 0 ? "warn" : "";

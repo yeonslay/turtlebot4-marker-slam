@@ -82,6 +82,30 @@ def test_deadline_cancels_active_action(mission):
     assert 'cancel' in node.events and 'zero' in node.events
 
 
+def test_unlimited_mission_keeps_planning_after_ten_minutes(mission):
+    node,clock = mission
+    node.cfg['time_limit_enabled'] = False
+    node.state,node.observe_until = 'OBSERVE',1e9
+    clock.now = 3601.
+    node.tick()
+    assert node.state == 'OBSERVE' and math.isinf(node.mission_remaining())
+    # The finite default remains available for the next independent run.
+    node.cfg['time_limit_enabled'] = True
+    node.tick()
+    assert node.state == 'FINISHING' and node.reason == 'time_limit'
+
+
+@pytest.mark.parametrize('problem',['bumper','scan_missing_or_stale'])
+def test_unlimited_mission_still_stops_on_health_failure(mission,problem):
+    node,clock = mission
+    node.cfg['time_limit_enabled'] = False
+    clock.now = 3601.
+    node.health = lambda:problem
+    node.tick()
+    assert node.state == 'FINISHING' and node.reason == problem
+    assert 'zero' in node.events
+
+
 def test_surface_coverage_requires_three_distinct_processed_camera_frames(mission):
     node,_=mission
     node.cfg.update(grounded_surface_coverage=True,camera_observation_range=2.4)

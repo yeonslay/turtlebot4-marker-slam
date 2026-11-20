@@ -96,7 +96,7 @@ def goal_summary(status, pose):
     return summary
 
 
-STATUS_FIELDS = ('run_id', 'state', 'reason', 'elapsed', 'remaining', 'time_source', 'observed_views',
+STATUS_FIELDS = ('run_id', 'state', 'reason', 'elapsed', 'remaining', 'time_limit_enabled', 'time_source', 'observed_views',
                  'settled_arrivals', 'translation_stalls', 'rear_turns', 'health_pauses', 'health_problem',
                  'navigation_retries', 'navigation_retry_reason', 'deferred_targets', 'last_navigation_result', 'readiness', 'stop_confirmed',
                  'rgb_candidate', 'retired_frontiers', 'marker_range_limit')

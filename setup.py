@@ -24,5 +24,6 @@ setup(
         'generate_sim = osp_project.sim_world:main',
         'origin_anchor = osp_project.origin:main',
         'depth_obstacles = osp_project.depth_obstacles:main',
+        'navigation_map = osp_project.navigation_map:main',
     ]},
 )

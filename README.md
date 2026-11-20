@@ -335,7 +335,10 @@ Nav2의 **NavFn**이 알려진 빈 공간에서 전역 경로를 만들고, **MP
 | `stationary_look_limit` | 2 | 이동 없이 제자리 관측을 허용할 횟수 |
 | `stop_on_no_route` / `no_route_wait` | true / 4.0 | 갈 곳이 없을 때 끝내기 / 기다릴 시간(초) |
 | `depth_obstacle_topic` | `''` | 깊이 장애물 입력(끔). 켜려면 `/osp/depth_obstacles` |
-| `navigation_tuning.max_linear_speed` / `max_angular_speed` | 0.25 / 0.65 | 최대 속도 |
+| `navigation_tuning.max_linear_speed` / `max_angular_speed` | 0.306 / 0.85 | 최대 선속도(m/s) / 각속도(rad/s) |
+| `navigation_tuning.max_linear_acceleration` / `max_linear_deceleration` | 3.0 / 3.0 | MPPI·속도 스무더의 선가속도 / 감속도 크기(m/s²) |
+| `navigation_tuning.max_angular_acceleration` | 4.0 | MPPI·속도 스무더의 각가속도 크기(rad/s²) |
+| `navigation_tuning.spin_max_angular_speed` / `spin_angular_acceleration` | 0.80 / 1.0 | 제자리 회전 속도(rad/s) / 가속도(rad/s²) |
 | `navigation_tuning.goal_heading_engage_distance` | 0.25 | MPPI가 도착 방향을 맞추기 시작하는 거리(m) |
 | `navigation_tuning.path_align_weight` | 3.0 | MPPI 경로 정렬 가중치 |
 

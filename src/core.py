@@ -115,16 +115,21 @@ class Grid:
     origin: tuple
 
     def world(self, row, col):
+        """Return cell centers for scalar or array row and column indices."""
         x, y = (col+.5)*self.resolution, (row+.5)*self.resolution
         ox, oy, yaw = self.origin
         c, s = math.cos(yaw), math.sin(yaw)
         return np.array([ox+c*x-s*y, oy+s*x+c*y])
 
-    def index(self, x, y):
+    def _fractional_indices(self, x, y):
         ox, oy, yaw = self.origin
         c, s = math.cos(yaw), math.sin(yaw)
         dx, dy = x-ox, y-oy
-        return math.floor((-s*dx+c*dy)/self.resolution), math.floor((c*dx+s*dy)/self.resolution)
+        return (-s*dx+c*dy)/self.resolution, (c*dx+s*dy)/self.resolution
+
+    def index(self, x, y):
+        row, col = self._fractional_indices(x, y)
+        return math.floor(row), math.floor(col)
 
     def inside(self, row, col):
         return 0 <= row < self.cells.shape[0] and 0 <= col < self.cells.shape[1]
@@ -177,27 +182,42 @@ class Grid:
             while endpoint is not None:
                 traversable[endpoint] = True
                 endpoint = previous[endpoint]
-        distances = np.full(safe.shape, np.inf)
-        distances[row, col] = 0
-        queue = deque([(row, col)])
-        # Four-connected paths avoid diagonal corner cutting.
+        # Pad with blocked cells so four-neighbour traversal can use flat
+        # offsets without wrapping across a row or cutting diagonally.
+        padded = np.pad(traversable, 1)
+        stride = padded.shape[1]
+        unvisited = bytearray(padded.astype(np.uint8).ravel())
+        distances = [math.inf] * len(unvisited)
+        start = (row+1)*stride + col+1
+        unvisited[start] = 0
+        distances[start] = 0.
+        queue = deque([start])
+        offsets = (-stride, stride, -1, 1)
+        step = float(self.resolution)
         while queue:
-            r, c = queue.popleft()
-            for nr, nc in ((r-1,c), (r+1,c), (r,c-1), (r,c+1)):
-                if self.inside(nr, nc) and traversable[nr,nc] and np.isinf(distances[nr,nc]):
-                    distances[nr,nc] = distances[r,c]+self.resolution
-                    queue.append((nr,nc))
-        return safe, distances
+            cell = queue.popleft()
+            next_distance = distances[cell] + step
+            for offset in offsets:
+                neighbour = cell + offset
+                if unvisited[neighbour]:
+                    unvisited[neighbour] = 0
+                    distances[neighbour] = next_distance
+                    queue.append(neighbour)
+        return safe, np.asarray(distances).reshape(padded.shape)[1:-1, 1:-1]
 
     def line_clear(self, start, target, allow_unknown=False):
         a, b = np.array(start), np.array(target)
         n = max(2, int(np.linalg.norm(b-a)/self.resolution)*2)
-        # Last cell may be the wall carrying the marker.
-        for p in np.linspace(a,b,n)[:-2]:
-            r,c = self.index(*p)
-            if not self.inside(r,c) or (self.cells[r,c] < 0 and not allow_unknown) or self.cells[r,c] > 25:
-                return False
-        return True
+        if n == 2:
+            return True
+        # Preserve endpoint tolerance for the wall carrying a marker.
+        rows, cols = self._fractional_indices(*np.linspace(a, b, n)[:-2].T)
+        height, width = self.cells.shape
+        if not np.all((rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)):
+            return False
+        # In bounds, truncation yields the same index as floor.
+        cells = self.cells[rows.astype(np.intp), cols.astype(np.intp)]
+        return bool(np.all(cells <= 25) and (allow_unknown or np.all(cells >= 0)))
 
 
 def choose_goal(grid, robot, clearance, visited=(), blocked=(), target=None,reachability=None,seen_from=None,view_blocked=()):
@@ -307,9 +327,11 @@ def surface_samples(grid,box_faces=None,include_thin=False):
             for fraction in (np.arange(max(1,math.ceil(length/.8)))+.5)/max(1,math.ceil(length/.8)):
                 point = a+fraction*delta
                 samples.extend([(point,normal),(point,-normal)])
-    labels,count = ndimage.label(ndimage.binary_dilation(occupied),structure=np.ones((3,3)))
-    for label in range(1,count+1):
-        rows,cols = np.where((labels == label) & occupied)
+    labels,_ = ndimage.label(ndimage.binary_dilation(occupied),structure=np.ones((3,3)))
+    for label,region in enumerate(ndimage.find_objects(labels),start=1):
+        rows,cols = np.where((labels[region] == label) & occupied[region])
+        rows += region[0].start
+        cols += region[1].start
         if len(rows) < (2 if include_thin else 5) or max(np.ptp(rows),np.ptp(cols))*grid.resolution > 3.5:
             continue
         points = np.float32([grid.world(r,c) for r,c in zip(rows,cols)])
@@ -444,12 +466,15 @@ def visible_surface_patches(grid,surfaces,pose,max_range,min_cosine=.65):
 
 def inspection_candidates(grid,robot,clearance,inspected=(),blocked=(),reachability=None,
                           standoff=1.5,max_range=2.2,paired_box_views=False,box_groups=None,transit_views=(),include_thin=False,
-                          observed_surfaces=None):
+                          observed_surfaces=None,*,sampled_surfaces=None):
     safe,distances = grid.reachable(robot,clearance) if reachability is None else reachability
     row,col = grid.index(*robot[:2])
     can_turn_here = grid.inside(row,col) and safe[row,col]
-    box_faces = [] if paired_box_views or box_groups is not None else None
-    surfaces = surface_samples(grid,box_faces,include_thin)
+    if sampled_surfaces is None:
+        box_faces = [] if paired_box_views or box_groups is not None else None
+        surfaces = surface_samples(grid,box_faces,include_thin)
+    else:
+        surfaces, box_faces = sampled_surfaces
     compact = np.zeros(len(surfaces),dtype=bool)
     if box_groups is not None:
         box_groups.extend(compact_box_groups(surfaces,box_faces,allow_partial=paired_box_views))
@@ -540,10 +565,12 @@ def nav_goal_reachability(grid, costmap, robot, reachability):
     safe, distances = reachability
     permitted = np.zeros_like(safe)
     connected = connected_nav_cells(costmap, robot)
-    for row, col in zip(*np.nonzero(safe & np.isfinite(distances))):
-        cell = costmap.index(*grid.world(row, col))
-        if costmap.inside(*cell) and connected[cell]:
-            permitted[row, col] = True
+    rows, cols = np.nonzero(safe & np.isfinite(distances))
+    cost_rows, cost_cols = costmap._fractional_indices(*grid.world(rows, cols))
+    height, width = costmap.cells.shape
+    inside = (cost_rows >= 0) & (cost_rows < height) & (cost_cols >= 0) & (cost_cols < width)
+    permitted[rows[inside], cols[inside]] = connected[
+        cost_rows[inside].astype(np.intp), cost_cols[inside].astype(np.intp)]
     return permitted, distances
 
 
@@ -1047,6 +1074,7 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
             if goal is not None:
                 diagnostic['approach_target'] = record.get('id')
                 return goal,diagnostic
+    sampled_surfaces = None
     if corridor_forward and simple_remaining is not None and simple_remaining >= 40.:
         # A turn changes camera yaw but does not reverse the direction of travel.
         past = next((np.array(p[:2]) for p in reversed(transit_views)
@@ -1054,7 +1082,7 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
         travel_yaw = robot[2] if past is None else math.atan2(robot[1]-past[1], robot[0]-past[0])
         boxes = []
         if allow_look:
-            surface_samples(grid, boxes)
+            sampled_surfaces = surface_samples(grid, boxes), boxes
         if boxes and past is not None and grid.inside(r,c) and reachability[0][r,c]:
             back = passed_box_face(grid, robot, travel_yaw, transit_views, observed_surfaces,
                                    attempted_backs, max_range, boxes)
@@ -1086,7 +1114,8 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
     if simple_remaining is not None:
         goal,diagnostic = plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
             reachability,standoff,max_range,transit_views,observed_surfaces,
-            mapping_weight,gain_cap,simple_remaining,diagnostic,frontier_block_radius,allow_look,attempted_backs)
+            mapping_weight,gain_cap,simple_remaining,diagnostic,frontier_block_radius,allow_look,attempted_backs,
+            sampled_surfaces=sampled_surfaces)
         if goal is None and allow_detour and detour_costmap is not None and simple_remaining >= 20.:
             reference_yaw = robot[2] if detour_reference_yaw is None else detour_reference_yaw
             goal = detour_waypoint(grid,detour_costmap,robot,clearance,visited,blocked,
@@ -1518,11 +1547,13 @@ def corridor_waypoint(grid, robot, reachability, visited, blocked, blocked_radiu
 
 def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
                             reachability,standoff,max_range,transit_views,observed_surfaces,
-                            mapping_weight,gain_cap,remaining,diagnostic,frontier_block_radius=.65,allow_look=True,attempted_backs=()):
+                            mapping_weight,gain_cap,remaining,diagnostic,frontier_block_radius=.65,allow_look=True,attempted_backs=(),
+                            *,sampled_surfaces=None):
     """One global ranking; only actual camera evidence retires surface patches."""
     inspections,surfaces,covered,available=inspection_candidates(
         grid,robot[:2],clearance,inspected,blocked,reachability,standoff,max_range,
-        paired_box_views=True,transit_views=transit_views,observed_surfaces=observed_surfaces)
+        paired_box_views=True,transit_views=transit_views,observed_surfaces=observed_surfaces,
+        sampled_surfaces=sampled_surfaces)
     attempted_faces = [attempt[2:] for attempt in attempted_backs]
     if attempted_faces:
         available &= ~observed_surface_mask(surfaces, attempted_faces)

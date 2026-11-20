@@ -293,4 +293,114 @@ def test_hardware_launch_applies_tighter_clearance_and_inflation(tmp_path):
         actual=generated[name][name]['ros__parameters']
         assert actual['inflation_layer']['inflation_radius']==.35
         assert actual['footprint']==original[name][name]['ros__parameters']['footprint']
+        layer = 'voxel_layer' if name == 'local_costmap' else 'obstacle_layer'
+        assert actual['static_layer']['map_topic']=='/osp/navigation_map'
+        assert actual[layer]['scan']['marking'] and actual[layer]['scan']['clearing']
+        assert actual[layer]['scan']['inf_is_valid']
+    assert mission['mission']['ros__parameters']['map_topic']=='/osp/navigation_map'
+    assert mission['recorder']['ros__parameters']['map_topic']=='/map'
     assert generated['collision_monitor']['ros__parameters']['source_timeout']==original['collision_monitor']['ros__parameters']['source_timeout']
+    controller=generated['controller_server']['ros__parameters']['FollowPath']
+    smooth=generated['velocity_smoother']['ros__parameters']
+    behavior=generated['behavior_server']['ros__parameters']
+    assert (controller['vx_max'],controller['wz_max'])==(.306,.85)
+    assert (controller['ax_max'],controller['ax_min'],controller['az_max'])==(3.,-3.,4.)
+    assert smooth['max_velocity']==[.306,0.,.85]
+    assert smooth['max_accel']==[3.,0.,4.] and smooth['max_decel']==[-3.,0.,-4.]
+    assert (behavior['max_rotational_vel'],behavior['rotational_acc_lim'])==(.80,1.)
+
+
+def test_navigation_map_clears_only_confirmed_free_space():
+    from nav_msgs.msg import OccupancyGrid
+    from osp_project.navigation_map import NavigationMap
+
+    rclpy.init()
+    node = NavigationMap()
+    try:
+        msg = OccupancyGrid()
+        msg.header.frame_id = 'map'
+        msg.info.resolution = .1
+        msg.info.width = msg.info.height = 70
+        msg.info.origin.position.x = msg.info.origin.position.y = -3.55
+        msg.info.origin.orientation.w = 1.
+        cells = np.zeros((70,70),dtype=np.int8)
+        cells[35,45] = 100  # Can be cleared when the beam reaches the wall beyond it.
+        cells[35,55] = 100  # Wall at the beam's endpoint.
+        cells[36,45] = -1  # Unmapped cell stays unknown.
+        msg.data = cells.ravel()
+        node.on_map(msg)
+
+        tf = TransformStamped()
+        tf.header.frame_id = 'map'
+        tf.child_frame_id = 'laser'
+        tf.transform.rotation.w = 1.
+        node.buffer.set_transform_static(tf, 'unit_test')
+        scan = LaserScan()
+        scan.header.frame_id = 'laser'
+        scan.angle_min = -.5
+        scan.angle_increment = .01
+        scan.range_min, scan.range_max = .05, 12.
+        published = []
+        node.publisher = SimpleNamespace(publish=published.append)
+
+        def observe(distance):
+            scan.ranges = [distance]*101
+            scan.header.stamp = node.get_clock().now().to_msg()
+            node.on_scan(scan)
+            node.update()
+            return np.asarray(published[-1].data).reshape(cells.shape)
+
+        for _ in range(3):
+            assert observe(math.inf)[35,45] == 100
+        assert observe(2.)[35,45] == 100
+        assert observe(2.)[35,45] == 100
+        cleared = observe(2.)
+        assert (cleared[35,45],cleared[35,55],cleared[36,45]) == (0,100,-1)
+        node.last_scan_time -= Duration(seconds=1)
+        node.update()
+        assert np.array_equal(np.asarray(published[-1].data).reshape(cells.shape), cells)
+        for _ in range(3):
+            observe(2.)
+        assert observe(1.)[35,45] == 100
+        assert np.array_equal(np.asarray(msg.data).reshape(cells.shape), cells)
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+@pytest.mark.parametrize('key,value',[
+    ('max_linear_acceleration',0.),('max_linear_deceleration',-1.),
+    ('max_angular_acceleration',float('nan')),('spin_angular_acceleration',float('inf')),
+    ('spin_max_angular_speed',.9),('max_linear_speed',.31),('max_angular_speed',.86)])
+def test_motion_limits_reject_invalid_settings(key,value):
+    import copy
+    import importlib.util
+    from pathlib import Path
+    from ament_index_python.packages import get_package_share_directory
+    import yaml
+    spec=importlib.util.spec_from_file_location('mission_launch_motion',Path(__file__).parents[1]/'resources/mission.launch.py')
+    launch=importlib.util.module_from_spec(spec);spec.loader.exec_module(launch)
+    nav=yaml.safe_load((Path(get_package_share_directory('turtlebot4_navigation'))/'config/nav2.yaml').read_text())
+    original=copy.deepcopy(nav)
+    tuning=dict(max_linear_speed=.30,max_angular_speed=.8)
+    tuning[key]=value
+    with pytest.raises(ValueError):
+        launch.configure_motion_limits(nav,tuning)
+    assert nav==original
+
+
+def test_motion_limits_preserve_default_acceleration_without_override():
+    import copy
+    import importlib.util
+    from pathlib import Path
+    from ament_index_python.packages import get_package_share_directory
+    import yaml
+    spec=importlib.util.spec_from_file_location('mission_launch_default_motion',Path(__file__).parents[1]/'resources/mission.launch.py')
+    launch=importlib.util.module_from_spec(spec);spec.loader.exec_module(launch)
+    nav=yaml.safe_load((Path(get_package_share_directory('turtlebot4_navigation'))/'config/nav2.yaml').read_text())
+    original=copy.deepcopy(nav)
+    launch.configure_motion_limits(nav,dict(max_linear_speed=.25,max_angular_speed=.65))
+    for key in ('ax_max','ax_min','az_max'):
+        assert nav['controller_server']['ros__parameters']['FollowPath'][key]==original['controller_server']['ros__parameters']['FollowPath'][key]
+    for key in ('max_accel','max_decel'):
+        assert nav['velocity_smoother']['ros__parameters'][key]==original['velocity_smoother']['ros__parameters'][key]
