@@ -12,6 +12,9 @@ from scipy import ndimage
 from osp_project.core import Grid
 
 
+LEG_FACE_DIRECTIONS = ('west','south','east','north')
+
+
 def load_scene(name=None,config_path='resources/simulation.yaml'):
     config = yaml.safe_load(Path(config_path).read_text(encoding='utf-8'))
     name = config['scenario'] if name is None else name
@@ -78,21 +81,29 @@ def scene_grid(scene,resolution=.05):
     return occupied.astype(np.int16)*100
 
 
+def paper_half_width(target):
+    if 'paper_margin' in target:
+        return target['size']/2+target['paper_margin']
+    return target['size']*.65
+
+
 def target_hidden(scene,pose,target,grid=None):
     """Simulator-only visibility test, including the paper's horizontal extent."""
     normal = np.array([math.cos(target['yaw']),math.sin(target['yaw'])])
     position = np.array([pose['x'],pose['y']])
     face = np.array([target['x'],target['y']])
     mount = target['attached_to']
+    fitted_marker = mount.startswith(('column_','table_'))
+    half_paper = paper_half_width(target)
     if not mount.startswith('wall_'):
         behind = np.dot(position-face,normal) >= scene['randomization']['hidden_margin']
-        if behind or not mount.startswith('column_'):
+        if behind or not fitted_marker:
             return bool(behind)
         if 'yaw' in pose:
             delta = face-position
             bearing = math.atan2(delta[1],delta[0])-pose['yaw']
             heading_error = abs(math.atan2(math.sin(bearing),math.cos(bearing)))
-            angular_radius = math.asin(min(1.,target['size']*.65/max(np.linalg.norm(delta),.001)))
+            angular_radius = math.asin(min(1.,half_paper/max(np.linalg.norm(delta),.001)))
             # The RGB camera has a 66-degree horizontal FoV. Leave extra room
             # for camera offset and the difference between expected and actual yaw.
             if heading_error > math.radians(43.)+angular_radius:
@@ -101,26 +112,27 @@ def target_hidden(scene,pose,target,grid=None):
         xmin,_,ymin,_ = scene_bounds(scene)
         grid = Grid(scene_grid(scene),.05,(xmin,ymin,0.))
     tangent = np.array([-normal[1],normal[0]])
-    endpoint_offset = .04 if mount.startswith('column_') else .02
+    endpoint_offset = .04 if fitted_marker else .02
     return all(not grid.line_clear(position,face-normal*endpoint_offset+tangent*offset)
-               for offset in (-target['size']*.65,0.,target['size']*.65))
+               for offset in (-half_paper,0.,half_paper))
 
 
-def sample_body_marker_faces(body,target,rng):
+def sample_body_marker_faces(body,target,rng,*,centered=False):
     for side in range(4):
         yaw = body['yaw']+side*math.pi/2
         inward = np.array([math.cos(yaw),math.sin(yaw)])
         tangent = np.array([-inward[1],inward[0]])
         depth,breadth = (body['sx'],body['sy']) if side % 2 == 0 else (body['sy'],body['sx'])
-        slide = breadth/2-target['size']*1.3/2-.08
-        if slide < 0:
+        slide = breadth/2-paper_half_width(target)-.08
+        if slide < 0 and not centered:
             continue
-        face = np.array([body['x'],body['y']])-inward*depth/2+tangent*rng.uniform(-slide,slide)
+        offset = 0. if centered else rng.uniform(-slide,slide)
+        face = np.array([body['x'],body['y']])-inward*depth/2+tangent*offset
         yield dict(target,x=float(face[0]),y=float(face[1]),yaw=float(yaw),attached_to=body['name']),face,inward,tangent
 
 
 def column_marker_candidates(scene,columns,target,targets,poses,grid,labels,component,rng):
-    half_paper = target['size']*.65
+    half_paper = paper_half_width(target)
     candidates = []
     for column in columns:
         if not half_paper < target.get('z',.35) < column['height']-half_paper:
@@ -144,8 +156,47 @@ def column_marker_candidates(scene,columns,target,targets,poses,grid,labels,comp
     return candidates
 
 
+def table_leg_marker_candidates(scene,legs,target,targets,poses,grid,labels,component,rng):
+    """Centre the paper on a permitted leg face with a reachable frontal view."""
+    half_paper = paper_half_width(target)
+    height = target.get('z',.35)
+    viewing_distance = .8
+    allowed_faces = scene['randomization'].get('table_leg_marker_faces')
+    leg_bounds = [(part['name'],np.array([part['x'],part['y']]),math.hypot(part['sx'],part['sy'])/2)
+                  for part,_ in legs]
+    candidates = []
+    for leg,table_center in legs:
+        if abs(height-leg['z'])+half_paper >= leg['height']/2:
+            continue
+        for candidate,face,inward,tangent in sample_body_marker_faces(leg,target,rng,centered=True):
+            face_direction = LEG_FACE_DIRECTIONS[round(candidate['yaw']/(math.pi/2))%4]
+            if allowed_faces is None and np.dot(face-table_center,inward) >= 0:
+                continue
+            if allowed_faces is not None and face_direction not in allowed_faces:
+                continue
+            if any(np.linalg.norm(face-[t['x'],t['y']])<.75 for t in targets):
+                continue
+            # The grid skips the endpoint cell. Check adjacent legs in the
+            # viewing strip explicitly, including legs on joined tables.
+            if any(name != leg['name'] and -viewing_distance-radius <= (center-face) @ inward <= radius
+                   and abs((center-face) @ tangent) <= half_paper+radius
+                   for name,center,radius in leg_bounds):
+                continue
+            # A narrow leg yields more consecutive laser points at this range.
+            view = face-inward*viewing_distance
+            row,col = grid.index(*view)
+            if not grid.inside(row,col) or labels[row,col] != component:
+                continue
+            if not all(grid.line_clear(view,face-inward*.04+tangent*offset)
+                       for offset in (-half_paper,0.,half_paper)):
+                continue
+            if all(target_hidden(scene,pose,candidate,grid) for pose in poses):
+                candidates.append(candidate)
+    return candidates
+
+
 def randomize_layout(scene,rng):
-    """Optionally move, rotate and add boxes and shrink markers. Simulator-only.
+    """Optionally vary box placement and marker dimensions. Simulator-only.
 
     Off unless the randomization block asks for it, so existing seeds replay.
     Relocated boxes keep 0.75 m free around them and 1.6 m between centres, so
@@ -156,6 +207,15 @@ def randomize_layout(scene,rng):
     if scale != 1.:
         for target in scene['targets']:
             target['size'] = round(target['size']*scale,3)
+    margin_range = cfg.get('marker_paper_margin_range')
+    if margin_range is not None:
+        if not isinstance(margin_range,(list,tuple)) or len(margin_range) != 2:
+            raise ValueError('marker_paper_margin_range requires two values in metres')
+        minimum,maximum = map(float,margin_range)
+        if not 0. <= minimum <= maximum or not math.isfinite(maximum):
+            raise ValueError('marker_paper_margin_range must be finite, nonnegative and ordered')
+        for target,margin in zip(scene['targets'],rng.uniform(minimum,maximum,len(scene['targets']))):
+            target['paper_margin'] = float(margin)
     relocate,extra = cfg.get('relocate_obstacles',False),int(cfg.get('extra_obstacles',0))
     yaw_jitter = cfg.get('obstacle_yaw_jitter',0.)
     if not (relocate or extra or yaw_jitter):
@@ -187,7 +247,7 @@ def randomize_layout(scene,rng):
 
 
 def randomize_scene(template,seed):
-    """Sample a start and hidden wall, box or column targets in the simulator."""
+    """Sample a start and hidden wall, box, column or table-leg targets."""
     scene = deepcopy(template)
     rng = np.random.default_rng(seed)
     scene['seed'] = int(seed)
@@ -195,15 +255,40 @@ def randomize_scene(template,seed):
     randomize_layout(scene,rng)
     wall_count = cfg.get('wall_marker_count',0)
     if not 0 <= wall_count < len(scene['targets']):
-        raise ValueError('wall_marker_count must retain at least one box or column target')
+        raise ValueError('wall_marker_count must retain at least one non-wall target')
     column_probability = float(cfg.get('column_marker_probability',0.))
     if not 0. <= column_probability <= 1.:
         raise ValueError('column_marker_probability must be between 0 and 1')
     columns = [body for body in scene['partitions'] if body['name'].startswith('column_')]
     if column_probability and not columns:
         raise ValueError('column_marker_probability requires at least one column')
-    use_column = bool(column_probability and rng.random() < column_probability)
-    box_end = len(scene['targets'])-int(use_column)
+    leg_probability = float(cfg.get('table_leg_marker_probability',0.))
+    if not 0. <= leg_probability <= 1.:
+        raise ValueError('table_leg_marker_probability must be between 0 and 1')
+    if leg_probability and (scene.get('appearance') != 'demo_room' or not scene.get('furniture')):
+        raise ValueError('table_leg_marker_probability requires a furnished demo room')
+    if leg_probability:
+        leg_marker_size = float(cfg.get('table_leg_marker_size',.10))
+        if not math.isfinite(leg_marker_size) or leg_marker_size <= 0.:
+            raise ValueError('table_leg_marker_size must be finite and positive')
+        leg_marker_margin = cfg.get('table_leg_marker_margin')
+        if leg_marker_margin is not None:
+            leg_marker_margin = float(leg_marker_margin)
+            if not math.isfinite(leg_marker_margin) or leg_marker_margin < 0.:
+                raise ValueError('table_leg_marker_margin must be finite and nonnegative')
+        allowed_faces = cfg.get('table_leg_marker_faces')
+        if allowed_faces is not None and (not isinstance(allowed_faces,(list,tuple)) or not allowed_faces
+                                         or any(face not in LEG_FACE_DIRECTIONS for face in allowed_faces)):
+            raise ValueError('table_leg_marker_faces must list north, east, south or west')
+    use_leg = bool(leg_probability and rng.random() < leg_probability)
+    use_column = bool(not use_leg and column_probability and rng.random() < column_probability)
+    legs = []
+    if use_leg:
+        from osp_project.demo_room import furniture_parts, table_layout
+        centers = {t['name']: np.array([t['x'],t['y']]) for t in table_layout(scene)}
+        legs = [(part,centers[part['name'].rsplit('_leg_',1)[0]]) for part in furniture_parts(scene)
+                if part['name'].startswith('table_') and '_leg_' in part['name']]
+    box_end = len(scene['targets'])-int(use_leg or use_column)
     width,length = scene['room_size']
     xmin,_,ymin,_ = scene_bounds(scene)
     resolution = .05
@@ -246,7 +331,16 @@ def randomize_scene(template,seed):
             targets.append(candidates[rng.integers(len(candidates))])
         if len(targets) != len(indices):
             continue
-        if use_column:
+        if use_leg:
+            target = dict(target_order[-1],size=leg_marker_size)
+            target['paper_margin'] = (target.get('paper_margin',.005) if leg_marker_margin is None
+                                      else leg_marker_margin)
+            candidates = table_leg_marker_candidates(scene,legs,target,targets,poses,
+                                                     visibility_grid,labels,labels[row,col],rng)
+            if not candidates:
+                continue
+            targets.append(candidates[rng.integers(len(candidates))])
+        elif use_column:
             candidates = column_marker_candidates(scene,columns,target_order[-1],targets,poses,
                                                   visibility_grid,labels,labels[row,col],rng)
             if not candidates:
@@ -254,6 +348,7 @@ def randomize_scene(template,seed):
             targets.append(candidates[rng.integers(len(candidates))])
         for target in target_order[:wall_count]:
             candidates = []
+            half_paper = paper_half_width(target)
             for name,yaw,center,tangent,span in [
                     ('east',0.,[width/2-.05,0.],[0.,1.],length),
                     ('west',math.pi,[-width/2+.05,0.],[0.,1.],length),
@@ -263,7 +358,7 @@ def randomize_scene(template,seed):
                     face = np.asarray(center)+np.asarray(tangent)*slide
                     if name == 'south' and 'south_recess' in scene:
                         recess = scene['south_recess']
-                        margin = target['size']*.65+.05
+                        margin = half_paper+.05
                         if min(abs(slide-recess['x_min']),abs(slide-recess['x_max'])) <= margin:
                             continue
                         if recess['x_min'] < slide < recess['x_max']:
@@ -280,7 +375,7 @@ def randomize_scene(template,seed):
                     if (visibility_grid.inside(vr,vc) and labels[vr,vc] == labels[row,col]
                             and all(visibility_grid.line_clear(view,
                                 face-np.array([math.cos(yaw),math.sin(yaw)])*.04+np.asarray(tangent)*offset)
-                                for offset in (-target['size']*.65,0.,target['size']*.65))
+                                for offset in (-half_paper,0.,half_paper))
                             and all(target_hidden(scene,p,candidate,visibility_grid) for p in poses)):
                         candidates.append(candidate)
             if not candidates:
@@ -400,7 +495,8 @@ def main():
         content.append(f'<model name="target_{marker_id}"><static>true</static><pose>{x} {y} 0 0 0 {yaw}</pose>')
         if 'attached_to' not in target:
             content.append(box('support','.10 0 .5 0 0 0','.20 .8 1','.5 .5 .5 1'))
-        content.append(box('paper',f'-.002 0 {marker_height} 0 0 0',f'.002 {size*1.3} {size*1.3}','1 1 1 1',False))
+        paper_size = 2*paper_half_width(target)
+        content.append(box('paper',f'-.002 0 {marker_height} 0 0 0',f'.002 {paper_size} {paper_size}','1 1 1 1',False))
         for row in range(cells):
             for col in range(cells):
                 if pattern[row,col] == 0:
