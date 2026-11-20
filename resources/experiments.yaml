@@ -8196,3 +8196,28 @@ trials:
     mission:
       mission_time_source: ros
     navigation: {}
+  local_table_leg_s6102:
+    simulation_config: resources/demo_nochairs_control.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6102
+    wall_marker_count: 1
+    randomization:
+      table_leg_marker_probability: 1.0
+      table_leg_marker_size: 0.10
+      table_leg_marker_margin: 0.005
+    mission:
+      mission_time_source: ros
+    navigation: {}
+  local_table_leg_varied_s6102:
+    simulation_config: resources/demo_nochairs_control.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6102
+    wall_marker_count: 1
+    randomization:
+      marker_paper_margin_range: [0.002, 0.010]
+      table_leg_marker_probability: 1.0
+      table_leg_marker_size: 0.10
+      table_leg_marker_faces: [north, east, south, west]
+    mission:
+      mission_time_source: ros
+    navigation: {}

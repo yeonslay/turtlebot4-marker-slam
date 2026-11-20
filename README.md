@@ -436,6 +436,33 @@ ros2 run osp_project generate_sim --config run/tuning_validation/local_chairs_ir
 10 Hz로 낮춘다. 해당 센서나 충돌 형상을 제거하지 않는다.
 빈도를 낮춘 결과는 센서 시간 특성까지 동일한 비교로 해석하지 않는다.
 
+### 책상 다리 마커 실험
+
+`local_table_leg_s6102`는 의자 없는 책상 배치에서 벽·상자·책상 다리에 마커를 한 개씩 놓습니다.
+책상 다리의 바깥쪽 면 중앙에 검은 변 10 cm, 한쪽 흰 여백 5 mm인 표지판을 높이 32 cm에 붙입니다.
+표지판의 전체 폭은 11 cm이고, LiDAR에는 기존 5.5 cm 폭의 다리가 잡힙니다.
+다리 앞 약 0.8 m에서 접근 가능한 위치와 시야가 확보된 면을 고릅니다.
+
+```bash
+python3 src/experiments.py prepare local_table_leg_s6102
+ros2 run osp_project generate_sim --config run/tuning_validation/local_table_leg_s6102/simulation.yaml
+```
+
+`table_leg_marker_probability`의 기본값은 0입니다. 값이 1이면 한 자리를 책상 다리 마커에 배정합니다.
+`table_leg_marker_margin`은 한쪽 여백의 미터 단위 값입니다. 실물 인쇄물을 측정하면 그 값으로
+시험할 수 있습니다. 얇은 여백과 사선 시야에서는 현재 RGB 필터가 ID를 읽어도 후보를 제외할 수 있습니다.
+
+`local_table_leg_varied_s6102`는 각 마커의 한쪽 흰 여백을 **2~10 mm** 범위에서 개별적으로 뽑습니다.
+`marker_paper_margin_range`에 미터 단위로 범위를 지정하면 벽·상자·기둥·책상 다리 마커에 적용합니다.
+`table_leg_marker_margin`을 함께 지정하면 책상 다리 마커에 그 고정값을 우선 적용합니다.
+`table_leg_marker_faces`에는 마커가 바라볼 동서남북 방향을 지정합니다. 지정한 방향에서 시야와 접근 경로가
+확보된 면을 고릅니다. 생략하면 책상 바깥쪽을 향한 면에 배치합니다.
+
+```bash
+python3 src/experiments.py prepare local_table_leg_varied_s6102
+ros2 run osp_project generate_sim --config run/tuning_validation/local_table_leg_varied_s6102/simulation.yaml
+```
+
 ## 알려진 한계
 
 - **탐색은 매번 다음 한 곳만 고릅니다.** 근처를 지나가도 카메라가 다른 쪽을 보면 그 면을 보지 못하고,

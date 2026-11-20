@@ -950,6 +950,71 @@ def test_demo_randomizes_hidden_column_markers_on_front_and_side(seed,side):
     assert target_hidden(scene,camera,target,grid)
 
 
+@pytest.mark.parametrize('seed',[6102,7102])
+def test_demo_randomizes_table_leg_marker_with_a_narrow_paper_margin(seed):
+    from osp_project.demo_room import furniture_parts, table_layout
+    from experiments import clear_scene_segment
+    from sim_world import paper_half_width
+
+    template = load_scene(config_path='resources/demo_nochairs_control.yaml')
+    template['randomization'].update(table_leg_marker_probability=1.,
+                                     table_leg_marker_size=.10,table_leg_marker_margin=.005)
+    scene = randomize_scene(template,seed)
+    assert randomize_scene(template,seed) == scene
+    marker, = [t for t in scene['targets'] if t['attached_to'].startswith('table_')]
+    assert len(scene['targets']) == 3
+    assert sum(t['attached_to'].startswith('wall_') for t in scene['targets']) == 1
+    assert sum(t['attached_to'] in {o['name'] for o in scene['obstacles']} for t in scene['targets']) == 1
+    assert marker['size'] == .10 and marker['paper_margin'] == .005
+    assert 2*paper_half_width(marker) == pytest.approx(.11)
+
+    leg, = [p for p in furniture_parts(scene) if p['name'] == marker['attached_to']]
+    table, = [t for t in table_layout(scene) if t['name'] == leg['name'].rsplit('_leg_',1)[0]]
+    inward = np.array([math.cos(marker['yaw']),math.sin(marker['yaw'])])
+    face = np.array([marker['x'],marker['y']])
+    assert np.allclose(face,np.array([leg['x'],leg['y']])-inward*leg['sx']/2)
+    assert np.dot(face-[table['x'],table['y']],inward) < 0
+    view = face-inward*.8
+    xmin,_,ymin,_ = scene_bounds(scene)
+    grid = Grid(scene_grid(scene),.05,(xmin,ymin,0.))
+    for name in ('robot_spawn','robot_start_expected'):
+        assert target_hidden(scene,scene[name],marker,grid)
+    start = scene['robot_start_expected']
+    _,distances = grid.reachable((start['x'],start['y']),.30)
+    assert np.isfinite(distances[grid.index(*view)])
+    assert not target_hidden(scene,dict(x=view[0],y=view[1],yaw=marker['yaw']),marker,grid)
+    other_legs = [p for p in furniture_parts(scene) if '_leg_' in p['name'] and p['name'] != leg['name']]
+    tangent = np.array([-inward[1],inward[0]])
+    half_paper = paper_half_width(marker)
+    for offset in (-half_paper,0.,half_paper):
+        assert clear_scene_segment(dict(obstacles=other_legs,partitions=[]),view,face+tangent*offset)
+
+
+@pytest.mark.parametrize('direction,normal',[('north',[0,1]),('east',[1,0]),
+                                              ('south',[0,-1]),('west',[-1,0])])
+def test_demo_randomizes_marker_margins_on_requested_table_leg_face(direction,normal):
+    template = load_scene(config_path='resources/demo_nochairs_control.yaml')
+    template['randomization'].update(table_leg_marker_probability=1.,
+                                     table_leg_marker_faces=[direction],
+                                     marker_paper_margin_range=[.002,.010])
+    scene = randomize_scene(template,6102)
+    assert randomize_scene(template,6102) == scene
+    marker, = [t for t in scene['targets'] if t['attached_to'].startswith('table_')]
+    assert np.allclose(-np.array([math.cos(marker['yaw']),math.sin(marker['yaw'])]),normal)
+    margins = [t['paper_margin'] for t in scene['targets']]
+    assert all(.002 <= margin <= .010 for margin in margins)
+    assert len(set(margins)) == 3
+    assert all(target_hidden(scene,scene['robot_start_expected'],t) for t in scene['targets'])
+
+
+def test_demo_applies_configured_paper_margin_to_column_markers():
+    template = load_scene(config_path='resources/demo_nochairs_control.yaml')
+    template['randomization'].update(column_marker_probability=1.,marker_paper_margin_range=[.007,.007])
+    scene = randomize_scene(template,6102)
+    assert any(t['attached_to'].startswith('column_') for t in scene['targets'])
+    assert all(t['paper_margin'] == .007 for t in scene['targets'])
+
+
 def test_observed_surface_endpoint_tolerance_stays_on_visible_side():
     cells=np.zeros((60,60),dtype=int)
     cells[:,30:34]=100
