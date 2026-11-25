@@ -184,6 +184,7 @@ function renderDiagnostics(data) {
     ["Nav2 경로 갱신", `${data.plan_count ?? 0}회`],
     ["마지막 도착 판정", nav ? `${nav.accepted ? "도착" : "실패"} · 오차 ${number(nav.position_error_m)}m` : "—"],
     ["현재 목표 재시도", status.navigation_retries],
+    ["재시도 끝에 포기한 목표", status.navigation_goals_given_up ?? "—"],
     ["최근 Nav2 오류", nav?.error_code ? `${nav.error_code} · ${nav.error_msg || ""}` : "—"],
     ["관측 횟수", status.observed_views],
     ["정지 도착 / 이동 정체", `${status.settled_arrivals ?? "—"} / ${status.translation_stalls ?? "—"}`],

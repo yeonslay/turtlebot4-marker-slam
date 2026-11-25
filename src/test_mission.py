@@ -1106,8 +1106,10 @@ def test_nav2_transient_result_retains_goal_and_retries_with_limit(mission,code)
         node.events.clear()
     node.state='NAVIGATE'
     node.result(future)
-    assert node.state=='FINISHING' and node.reason=='navigation_retry_exhausted'
-    assert node.navigation_retries==2 and not node.blocked
+    # The spent budget gives up this goal only; the mission keeps exploring.
+    assert node.state=='EXPLORE' and node.reason=='running'
+    assert node.navigation_retries==2 and node.navigation_goals_given_up==1
+    assert node.blocked[0][0]==goal[:2]
 
 
 def test_real_no_path_result_selects_an_alternative(mission):
@@ -1142,9 +1144,10 @@ def test_sensor_pause_preserves_navigation_goal_until_cancel_ack(mission):
     assert node.events[-1]==('retry',goal)
 
 
-def test_retried_goal_requires_fresh_safe_route_and_stops_if_blocked(mission):
+def test_retried_goal_requires_fresh_safe_route_and_is_given_up_if_blocked(mission):
     node,clock=mission
     node.cfg.update(navigation_retry_limit=2,navigation_retry_delay=.75,navigation_retry_wait=5.)
+    goal=node.goal
     node.action_done(False,102,'TF error')
     node.nav2_can_reach=lambda pose,target:False
     node.navigate=lambda *args,**kwargs:pytest.fail('blocked retry must not move')
@@ -1153,4 +1156,31 @@ def test_retried_goal_requires_fresh_safe_route_and_stops_if_blocked(mission):
     assert node.state=='NAV_WAIT'
     clock.now+=5
     node.tick()
-    assert node.reason=='navigation_retry_goal_blocked' and not node.blocked
+    assert node.state=='EXPLORE' and node.reason=='running'
+    assert node.blocked[0][0]==goal[:2] and node.navigation_goals_given_up==1
+
+
+def test_sensor_pauses_past_the_retry_budget_give_up_only_that_goal(mission):
+    node,_=mission
+    node.cfg.update(health_grace=10.,navigation_retry_limit=2,navigation_retry_delay=.75,navigation_retry_wait=5.)
+    goal=node.goal
+    node.navigation_retry_count=2
+    node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    node.health=lambda:'scan_missing_or_stale'
+    node.tick()
+    assert node.state=='CANCELING' and node.cancel_next=='EXPLORE'
+    assert node.blocked[0][0]==goal[:2] and node.navigation_goals_given_up==1
+    node.goal_handle=None
+    node.action_done(False)
+    assert node.state=='EXPLORE' and node.reason=='running'
+
+
+def test_rejected_goal_past_the_retry_budget_is_given_up(mission):
+    node,_=mission
+    node.cfg.update(require_nav2_lifecycle=True,navigation_retry_limit=2,
+                    navigation_retry_delay=.75,navigation_retry_wait=5.)
+    goal=node.goal
+    node.navigation_retry_count=2
+    node.accepted(SimpleNamespace(result=lambda:SimpleNamespace(accepted=False)))
+    assert node.state=='EXPLORE' and node.reason=='running'
+    assert node.blocked[0][0]==goal[:2] and node.navigation_goals_given_up==1

@@ -18,8 +18,6 @@ REASON_LABELS = {
     'nav2_start_occupied': '로봇 현재 위치가 장애물 안전 영역 안에 있음',
     'nav2_start_unknown': '로봇 현재 위치의 비용 지도 미확인',
     'nav2_start_outside_map': '로봇 현재 위치가 비용 지도 밖임',
-    'navigation_retry_exhausted': '현재 목표 재시도 횟수 소진',
-    'navigation_retry_goal_blocked': '재시도 중 현재 목표의 안전 경로를 확인하지 못함',
     'bumper_contact': '범퍼 접촉', 'cliff_detected': '낭떠러지 감지', 'wheel_stall': '바퀴 걸림',
     'wheel_drop': '바퀴 들림', 'action_acceptance_timeout': 'Nav2가 목표를 받지 않음',
     'action_cancel_timeout': 'Nav2 목표 취소가 끝나지 않음'}
@@ -98,7 +96,7 @@ def goal_summary(status, pose):
 
 STATUS_FIELDS = ('run_id', 'state', 'reason', 'elapsed', 'remaining', 'time_limit_enabled', 'time_source', 'observed_views',
                  'settled_arrivals', 'translation_stalls', 'rear_turns', 'health_pauses', 'health_problem',
-                 'navigation_retries', 'navigation_retry_reason', 'deferred_targets', 'last_navigation_result', 'readiness', 'stop_confirmed',
+                 'navigation_retries', 'navigation_goals_given_up', 'navigation_retry_reason', 'deferred_targets', 'last_navigation_result', 'readiness', 'stop_confirmed',
                  'rgb_candidate', 'retired_frontiers', 'marker_range_limit')
 
 

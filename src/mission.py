@@ -195,6 +195,7 @@ class Mission(Node):
         self.plan_diagnostic = {}
         self.last_navigation_result = None
         self.navigation_retry_count = self.navigation_retries = 0
+        self.navigation_goals_given_up = 0
         self.navigation_retry_reason = None
         self.route_tail = []
         self.goal = None
@@ -604,7 +605,10 @@ class Mission(Node):
         handle = future.result()
         if not handle.accepted:
             if self.cfg.get('require_nav2_lifecycle',False) and self.state in ('NAVIGATE','SCAN'):
-                if self.queue_navigation_retry('goal_rejected'):
+                outcome = self.queue_navigation_retry('goal_rejected')
+                if outcome == 'exhausted':
+                    self.give_up_goal()
+                if outcome is not None:
                     return
                 self.state = 'EXPLORE'
                 self.last_select = time.monotonic()
@@ -623,12 +627,18 @@ class Mission(Node):
         self.action_done(success,getattr(result.result,'error_code',0),getattr(result.result,'error_msg',''))
 
     def queue_navigation_retry(self,reason):
+        """Resend the current goal after a transient failure.
+
+        Returns 'retry' when the goal will be resent, 'exhausted' when its
+        retry budget is spent (the caller then gives up only this goal and
+        keeps exploring), and None when retries do not apply."""
         limit = self.cfg.get('navigation_retry_limit',0)
         if not limit or self.goal is None or self.action_kind != 'navigate':
-            return False
+            return None
         if self.navigation_retry_count >= limit:
-            self.finish('navigation_retry_exhausted')
-            return True
+            self.navigation_goals_given_up = getattr(self,'navigation_goals_given_up',0)+1
+            self.navigation_retry_reason = 'exhausted:'+reason
+            return 'exhausted'
         self.navigation_retry_count += 1
         self.navigation_retries += 1
         self.navigation_retry_reason = reason
@@ -637,7 +647,14 @@ class Mission(Node):
         self.navigation_retry_deadline = now+self.cfg['navigation_retry_wait']
         self.state = 'NAV_WAIT'
         self.zero_velocity()
-        return True
+        return 'retry'
+
+    def give_up_goal(self):
+        """Drop only the current goal: remember it as blocked and choose another."""
+        if self.goal is not None:
+            self.blocked.append((self.goal[:2],time.monotonic()))
+        self.state = 'EXPLORE'
+        self.last_select = time.monotonic()
 
     def action_done(self,success,error_code=None,error_msg=''):
         if self.state in ('FINISHING','FINISHED'):
@@ -661,7 +678,9 @@ class Mission(Node):
                                                error_msg=error_msg,accepted=bool(success))
         transient = error_code in (0,100,102,200,202) or any(
             word in error_msg.lower() for word in ('transform','extrapolat'))
-        if not success and transient and self.queue_navigation_retry('nav2_error_'+str(error_code)):
+        # Once the budget is spent, fall through to the ordinary failure
+        # handling below: the goal is marked blocked and another is chosen.
+        if not success and transient and self.queue_navigation_retry('nav2_error_'+str(error_code)) == 'retry':
             return
         tolerance = self.cfg.get('nav_goal_position_tolerance',0.0)
         if self.action_kind == 'navigate' and self.goal is not None and tolerance > 0:
@@ -843,10 +862,10 @@ class Mission(Node):
             self.health_problem = problem
             if self.pending or self.goal_handle is not None:
                 if self.state != 'CANCELING':
-                    resume = self.queue_navigation_retry('sensor:'+problem)
-                    if self.state == 'FINISHING':
-                        return
-                    self.state,self.cancel_next = 'CANCELING','NAV_WAIT' if resume else 'EXPLORE'
+                    outcome = self.queue_navigation_retry('sensor:'+problem)
+                    if outcome == 'exhausted':
+                        self.give_up_goal()
+                    self.state,self.cancel_next = 'CANCELING','NAV_WAIT' if outcome == 'retry' else 'EXPLORE'
                 self.cancel_action()
             self.zero_velocity()
             return
@@ -883,7 +902,9 @@ class Mission(Node):
             if pose is not None and self.nav2_can_reach(pose,self.goal):
                 self.navigate(self.goal,align=False,retry=True)
             elif now >= self.navigation_retry_deadline:
-                self.finish('navigation_retry_goal_blocked')
+                self.navigation_goals_given_up = getattr(self,'navigation_goals_given_up',0)+1
+                self.navigation_retry_reason = 'goal_blocked'
+                self.give_up_goal()
             return
         stationary_timeout = self.cfg['stationary_goal_timeout']
         navigating = self.state=='NAVIGATE' and self.goal_handle is not None and self.action_kind=='navigate'
@@ -1229,6 +1250,7 @@ class Mission(Node):
                     settled_arrivals=getattr(self,'settled_arrivals',0),
                     rear_turns=getattr(self,'rear_turns',0),
                     navigation_retries=self.navigation_retries,
+                    navigation_goals_given_up=getattr(self,'navigation_goals_given_up',0),
                     navigation_retry_reason=self.navigation_retry_reason,
                     last_navigation_result=self.last_navigation_result,
                     readiness=self.health() if self.state == 'READY' else None,
