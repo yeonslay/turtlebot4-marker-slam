@@ -1,0 +1,268 @@
+scenario: demo_sidewalls_column
+scenes:
+  demo_sidewalls_column:
+    description: Demo room with full east/west chair banks and a column marker
+    room_size:
+    - 20.15
+    - 11.35
+    south_recess:
+      x_min: -1.65
+      x_max: 5.75
+      depth: 0.6
+    appearance: demo_room
+    wall_height: 3.2
+    wall_color: .90 .89 .86 1
+    floor_color: .63 .62 .59 1
+    partition_color: .91 .90 .87 1
+    reconstruction_notes:
+    - Three rows hold 53 chairs on the west and 54 on the east. Forty seats are occupied.
+    - A north-west column replaces the outer end seat. The east rows wrap around the marked box.
+    - The perimeter route runs on the room side of the chair banks.
+    randomization:
+      enabled: false
+      seed: 7301
+      wall_marker_count: 1
+      column_marker_probability: 1.0
+      spawn_clearance: 0.8
+      hidden_margin: 0.25
+      parked_chairs: true
+    robot_spawn:
+      x: -5.049999999999999
+      y: 3.6500000000000012
+      yaw: -0.7565224647802431
+    partitions:
+    - name: column_nw
+      x: -9.72
+      y: 5.35
+      sx: 0.62
+      sy: 0.65
+      height: 3.2
+      yaw: 0.0
+    - name: column_nc
+      x: -1.87
+      y: 5.35
+      sx: 0.55
+      sy: 0.65
+      height: 3.2
+      yaw: 0.0
+    - name: column_ne
+      x: 5.98
+      y: 5.35
+      sx: 0.55
+      sy: 0.65
+      height: 3.2
+      yaw: 0.0
+    - name: column_sw
+      x: -9.72
+      y: -5.95
+      sx: 0.62
+      sy: 0.65
+      height: 3.2
+      yaw: 0.0
+    - name: column_sc
+      x: -1.87
+      y: -5.95
+      sx: 0.55
+      sy: 0.65
+      height: 3.2
+      yaw: 0.0
+    - name: column_se
+      x: 5.98
+      y: -5.95
+      sx: 0.55
+      sy: 0.65
+      height: 3.2
+      yaw: 0.0
+    - name: east_wall_step
+      x: 9.875
+      y: 1.225
+      sx: 0.4
+      sy: 8.9
+      height: 3.2
+      yaw: 0.0
+    obstacles:
+    - name: aisle_box_w
+      x: -4.9
+      y: 0.65
+      sx: 0.65
+      sy: 0.6
+      height: 0.55
+      yaw: 0.0
+    - name: aisle_box_c
+      x: 0.0
+      y: 0.65
+      sx: 0.6
+      sy: 0.65
+      height: 0.6
+      yaw: 0.0
+    - name: aisle_box_s
+      x: 3.7
+      y: -1.55
+      sx: 0.65
+      sy: 0.6
+      height: 0.55
+      yaw: 0.0
+    - name: perimeter_box_e
+      x: 7.5
+      y: 2.0
+      sx: 0.6
+      sy: 0.65
+      height: 0.6
+      yaw: 0.0
+    furniture:
+      seat_pitch: 0.6
+      table_width: 0.7
+      tabletop_height: 0.75
+      wood_bounds:
+      - -7.52
+      - 5.61
+      - -4.24
+      - 3.44
+      edge_margin: 0.3
+      chairs:
+        frame: crossed_casters
+        width: 0.46
+        depth: 0.46
+        base_width: 0.58
+        base_depth: 0.54
+        wall_placements:
+        - {x: -9.745, y: -5.2, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -9.745, y: -4.59, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -9.745, y: -3.98, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -9.745, y: -3.37, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -9.745, y: -2.76, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -9.745, y: -2.15, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -9.745, y: -1.54, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -9.745, y: -0.93, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -9.745, y: -0.32, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -9.745, y: 0.29, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -9.745, y: 0.9, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -9.745, y: 1.51, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -9.745, y: 2.12, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -9.745, y: 2.73, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -9.745, y: 3.34, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -9.745, y: 3.95, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -9.745, y: 4.56, wall: west, row: 1, yaw: 1.5707963267948966, occupied: true}
+        - {x: -8.905, y: -5.2, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: -4.59, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: -3.98, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: -3.37, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: -2.76, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: -2.15, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: -1.54, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: -0.93, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: -0.32, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: 0.29, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: 0.9, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: 1.51, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: 2.12, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: 2.73, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: 3.34, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: 3.95, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: 4.56, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.905, y: 5.17, wall: west, row: 2, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: -5.2, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: -4.59, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: -3.98, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: -3.37, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: -2.76, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: -2.15, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: -1.54, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: -0.93, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: -0.32, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: 0.29, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: 0.9, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: 1.51, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: 2.12, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: 2.73, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: 3.34, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: 3.95, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: 4.56, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: -8.305, y: 5.17, wall: west, row: 3, yaw: 1.5707963267948966, occupied: false}
+        - {x: 9.745, y: -5.2, wall: east, row: 1, yaw: -1.5707963267948966, occupied: true}
+        - {x: 9.745, y: -4.59, wall: east, row: 1, yaw: -1.5707963267948966, occupied: true}
+        - {x: 9.745, y: -3.98, wall: east, row: 1, yaw: -1.5707963267948966, occupied: true}
+        - {x: 9.345, y: -3.37, wall: east, row: 1, yaw: -1.5707963267948966, occupied: true}
+        - {x: 9.345, y: -2.76, wall: east, row: 1, yaw: -1.5707963267948966, occupied: true}
+        - {x: 9.345, y: -2.15, wall: east, row: 1, yaw: -1.5707963267948966, occupied: true}
+        - {x: 9.345, y: -1.54, wall: east, row: 1, yaw: -1.5707963267948966, occupied: true}
+        - {x: 9.345, y: -0.93, wall: east, row: 1, yaw: -1.5707963267948966, occupied: true}
+        - {x: 9.345, y: -0.32, wall: east, row: 1, yaw: -1.5707963267948966, occupied: true}
+        - {x: 9.345, y: 0.29, wall: east, row: 1, yaw: -1.5707963267948966, occupied: false}
+        - {x: 9.345, y: 0.9, wall: east, row: 1, yaw: -1.5707963267948966, occupied: false}
+        - {x: 9.345, y: 1.51, wall: east, row: 1, yaw: -1.5707963267948966, occupied: false}
+        - {x: 9.345, y: 2.12, wall: east, row: 1, yaw: -1.5707963267948966, occupied: false}
+        - {x: 9.345, y: 2.73, wall: east, row: 1, yaw: -1.5707963267948966, occupied: true}
+        - {x: 9.345, y: 3.34, wall: east, row: 1, yaw: -1.5707963267948966, occupied: true}
+        - {x: 9.345, y: 3.95, wall: east, row: 1, yaw: -1.5707963267948966, occupied: true}
+        - {x: 9.345, y: 4.56, wall: east, row: 1, yaw: -1.5707963267948966, occupied: true}
+        - {x: 9.345, y: 5.17, wall: east, row: 1, yaw: -1.5707963267948966, occupied: true}
+        - {x: 8.505, y: -5.2, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.505, y: -4.59, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.505, y: -3.98, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.505, y: -3.37, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.505, y: -2.76, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.505, y: -2.15, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.505, y: -1.54, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.505, y: -0.93, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.505, y: -0.32, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.69, y: 0.29, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.69, y: 0.9, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.69, y: 1.51, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.69, y: 2.12, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.505, y: 2.73, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.505, y: 3.34, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.505, y: 3.95, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.505, y: 4.56, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.505, y: 5.17, wall: east, row: 2, yaw: -1.5707963267948966, occupied: false}
+        - {x: 7.905, y: -5.2, wall: east, row: 3, yaw: -1.5707963267948966, occupied: true}
+        - {x: 7.905, y: -4.59, wall: east, row: 3, yaw: -1.5707963267948966, occupied: true}
+        - {x: 7.905, y: -3.98, wall: east, row: 3, yaw: -1.5707963267948966, occupied: true}
+        - {x: 7.905, y: -3.37, wall: east, row: 3, yaw: -1.5707963267948966, occupied: true}
+        - {x: 7.905, y: -2.76, wall: east, row: 3, yaw: -1.5707963267948966, occupied: true}
+        - {x: 7.905, y: -2.15, wall: east, row: 3, yaw: -1.5707963267948966, occupied: true}
+        - {x: 7.905, y: -1.54, wall: east, row: 3, yaw: -1.5707963267948966, occupied: false}
+        - {x: 7.905, y: -0.93, wall: east, row: 3, yaw: -1.5707963267948966, occupied: false}
+        - {x: 7.905, y: -0.32, wall: east, row: 3, yaw: -1.5707963267948966, occupied: true}
+        - {x: 8.115, y: 0.29, wall: east, row: 3, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.115, y: 0.9, wall: east, row: 3, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.115, y: 1.51, wall: east, row: 3, yaw: -1.5707963267948966, occupied: false}
+        - {x: 8.115, y: 2.12, wall: east, row: 3, yaw: -1.5707963267948966, occupied: false}
+        - {x: 7.905, y: 2.73, wall: east, row: 3, yaw: -1.5707963267948966, occupied: false}
+        - {x: 7.905, y: 3.34, wall: east, row: 3, yaw: -1.5707963267948966, occupied: true}
+        - {x: 7.905, y: 3.95, wall: east, row: 3, yaw: -1.5707963267948966, occupied: true}
+        - {x: 7.905, y: 4.56, wall: east, row: 3, yaw: -1.5707963267948966, occupied: false}
+        - {x: 7.905, y: 5.17, wall: east, row: 3, yaw: -1.5707963267948966, occupied: false}
+      merge_visuals: true
+      column_spacing_scale: 0.95
+      row_spacing_scale: 1.0
+      column_spacing_anchor: 1.7375
+      row_spacing_anchor: -3.04
+      table_leg_end_inset: 0.04
+    targets:
+    - id: 15
+      size: 0.3
+      z: 0.32
+      x: -4.575
+      y: 0.65
+      yaw: 3.141592653589793
+      attached_to: aisle_box_w
+    - id: 32
+      size: 0.25
+      z: 0.32
+      x: 7.455155118571259
+      y: 1.675
+      yaw: 1.5707963267948966
+      attached_to: perimeter_box_e
+    - id: 7
+      size: 0.2
+      z: 0.32
+      x: -1.5700000000000003
+      y: 5.331432917766755
+      yaw: 3.141592653589793
+      attached_to: column_nc
+    seed: 7301
+    robot_start_expected:
+      x: -5.30452958009277
+      y: 3.890238824626242
+      yaw: 2.38507018880955

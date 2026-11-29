@@ -54,6 +54,7 @@ class Mission(Node):
                         record_transit_views=False,rgb_candidate_approach=False,frontier_first=False,
                         grounded_surface_coverage=False,rgb_reacquire_view=False,rgb_keep_view=False,rgb_edge_step=False,
                         complete_nearby_object=False,simple_exploration=False,corridor_forward=False,
+                        grouped_surface_scoring=False,
                         face_revisit_scheduler=False,face_revisit_age=90.,face_revisit_quota=3,
                         face_revisit_cost_aware=False,face_revisit_bounded=False,
                         object_face_commitment=False,
@@ -162,6 +163,7 @@ class Mission(Node):
         self.attempted_box_backs = []
         self.transit_views = []
         self.surface_observations = np.empty((0,4))
+        self.surface_attempts = []
         self.face_revisit_state = None
         self.face_revisit_progress_score = 0
         self.face_revisit_progress_time = 0.
@@ -172,6 +174,10 @@ class Mission(Node):
         self.coverage_frames = []
         self.last_coverage_stamp = -math.inf
         self.rgb_candidates = {}
+        self.weak_bearing_history = {}
+        self.weak_look_times = {}
+        self.weak_look_id,self.weak_registry = None,None
+        self.observe_from_stamp = None
         self.rgb_active = None
         self.rgb_paused = None
         self.rgb_resumptions = 0
@@ -302,6 +308,8 @@ class Mission(Node):
         if self.stable_since is not None and time.monotonic()-self.stable_since >= .5:
             for detection in data['detections']:
                 self.registry.add(detection['id'],detection['point'],data['stamp'],data['robot'])
+            if data.get('weak_detections') and age <= .5 and time.monotonic()-self.last_odom <= .5:
+                self.measure_weak_recheck(data)
         confirmed = {r['id'] for r in self.registry.records() if r['confirmed']}
         if self.cfg.get('rgb_candidate_approach',False):
             now = time.monotonic()
@@ -312,7 +320,7 @@ class Mission(Node):
                 old = self.rgb_candidates.get(marker_id)
                 if old is not None and data['stamp']<=old.get('stamp',-math.inf):
                     continue
-                consistent = (old is not None and 0 < data['stamp']-old['stamp'] <= 1.5
+                consistent = (old is not None and 0 < data['stamp']-old['stamp'] <= 3.5
                               and abs(math.atan2(math.sin(angle-old['yaw']),math.cos(angle-old['yaw']))) < .2)
                 hits = old.get('hits',1)+1 if consistent else 1
                 self.rgb_candidates[marker_id] = dict(yaw=angle,time=now,stamp=data['stamp'],hits=hits,
@@ -355,6 +363,83 @@ class Mission(Node):
             self.cancel_next = 'OBSERVE'
             self.state = 'CANCELING'
             self.cancel_action()
+        if (self.cfg.get('rgb_candidate_approach',False) and data.get('weak_bearings') and age <= .5
+                and not any(b['id'] not in confirmed for b in data.get('bearings',[]))):
+            self.check_weak_bearings(data,confirmed)
+
+    def check_weak_bearings(self,data,confirmed):
+        """Three independent bearings may interrupt exploration for one stationary look."""
+        if (self.rgb_active is not None or self.state not in ('EXPLORE','NAVIGATE','OBSERVE','SCAN')
+                or (self.goal and self.goal[3] in ('approach','rgb_approach','rgb_reacquire','weak_look')
+                    and self.state != 'EXPLORE') or not self.look_allowed()):
+            return
+        stamp = data['stamp']
+        if stamp-max(self.weak_look_times.values(),default=-math.inf) < 15.:
+            return
+        for bearing in data['weak_bearings']:
+            marker_id,angle = bearing['id'],bearing['yaw']
+            if (marker_id in confirmed or not math.isfinite(angle)
+                    or stamp-self.weak_look_times.get(marker_id,-math.inf) < 30.):
+                continue
+            first,last,yaw,hits = self.weak_bearing_history.get(marker_id,(stamp,-math.inf,angle,0))
+            if stamp <= last:
+                continue
+            if stamp-first > 1. or abs(math.remainder(angle-yaw,2*math.pi)) > .15:
+                first,yaw,hits = stamp,angle,0
+            self.weak_bearing_history[marker_id] = (first,stamp,yaw,hits+1)
+            if hits+1 < 3:
+                continue
+            self.weak_look_times[marker_id] = stamp
+            self.weak_look_id = marker_id
+            self.weak_registry = TargetRegistry(self.registry.min_hits,self.registry.gate,self.registry.max_spread,
+                                               self.registry.window,self.registry.association_radius)
+            self.goal = (*data['robot'][:2],angle,'weak_look')
+            self.observe_from_stamp = None
+            if self.pending or self.goal_handle is not None:
+                self.state,self.cancel_next = 'CANCELING','VERIFY_BEARING'
+                self.cancel_action()
+            else:
+                self.state = 'VERIFY_BEARING'
+            return
+
+    def weak_observation_target(self):
+        if self.goal and self.goal[3] == 'weak_look':
+            return self.weak_look_id
+        if self.goal and self.goal[3] == 'approach':
+            marker_id = self.plan_diagnostic.get('approach_target')
+            track = self.registry.tracks.get(marker_id)
+            if marker_id in self.weak_look_times and track is not None and track.confirmed:
+                return marker_id
+        return None
+
+    def measure_weak_recheck(self,data):
+        """Stage thin-margin positions privately until the normal registry confirms them."""
+        if (self.state != 'OBSERVE' or self.observe_from_stamp is None or self.rgb_active is not None
+                or not 0 <= data['stamp']-self.observe_from_stamp <= 3.):
+            return
+        marker_id = self.weak_observation_target()
+        bearing = next((b for b in data.get('weak_bearings',[]) if b['id']==marker_id),None)
+        if bearing is None:
+            return
+        offset = bearing['yaw']-data['robot_yaw']
+        if not math.isfinite(offset) or abs(math.remainder(offset,2*math.pi)) > .15:
+            return
+        for detection in data['weak_detections']:
+            if detection['id'] != marker_id:
+                continue
+            current = self.registry.tracks.get(marker_id)
+            registry = self.registry if current is not None and current.confirmed else self.weak_registry
+            if registry.add(marker_id,detection['point'],data['stamp'],data['robot']):
+                track = registry.tracks[marker_id]
+                if registry is not self.registry and track.confirmed:
+                    self.registry.tracks[marker_id] = track
+            return
+
+    def observe_arrival(self):
+        self.state = 'OBSERVE'
+        self.observe_until = time.monotonic()+self.cfg['observation_dwell']
+        self.observe_from_stamp = (self.get_clock().now().nanoseconds*1e-9
+                                   if self.weak_observation_target() is not None else None)
 
     def update_observation_limits(self,fx):
         """Never credit a face from farther than the real camera can decode the marker.
@@ -405,7 +490,8 @@ class Mission(Node):
             return
         seen = camera_surface_evidence(self.grid,[p for _,p in self.coverage_frames],
                                        self.view_range()*(.8 if moving else 1.),
-                                       oblique_walls=moving and self.cfg.get('corridor_forward',False))
+                                       oblique_walls=moving and self.cfg.get('corridor_forward',False),
+                                       extra_surfaces=self.plan_diagnostic.get('selected_wall_returns',()))
         new = seen[~observed_surface_mask(seen,self.surface_observations)]
         if len(new):
             self.surface_observations = np.concatenate((self.surface_observations,new))
@@ -586,6 +672,7 @@ class Mission(Node):
         if self.pending or self.goal_handle is not None:
             return
         self.pending,self.cancel_requested = True,False
+        self.observe_from_stamp = None
         self.action_started,self.action_kind = time.monotonic(),kind
         self.near_goal_since = None
         self.settled_since = None
@@ -699,7 +786,7 @@ class Mission(Node):
             # falls back to exactly that instead of writing the goal off.
             self.navigate(self.goal,align=False)
         elif not success:
-            if self.goal is not None:
+            if self.goal is not None and self.goal[3]!='weak_look':
                 self.blocked.append((self.goal[:2],time.monotonic()))
             self.state = 'EXPLORE'
             self.last_select = time.monotonic()
@@ -710,11 +797,9 @@ class Mission(Node):
             if self.cfg['separate_final_yaw']:
                 self.face_goal()
             else:
-                self.state = 'OBSERVE'
-                self.observe_until = time.monotonic()+self.cfg['observation_dwell']
+                self.observe_arrival()
         elif self.action_kind == 'look':
-            self.state = 'OBSERVE'
-            self.observe_until = time.monotonic()+self.cfg['observation_dwell']
+            self.observe_arrival()
         else:
             pose = self.robot_pose()
             if pose is not None:
@@ -796,8 +881,7 @@ class Mission(Node):
         pose = self.robot_pose()
         delta = 0. if pose is None else math.atan2(math.sin(self.goal[2]-pose[2]),math.cos(self.goal[2]-pose[2]))
         if abs(delta)<.1 or not self.look_allowed():
-            self.state = 'OBSERVE'
-            self.observe_until = time.monotonic()+self.cfg['observation_dwell']
+            self.observe_arrival()
         else:
             if self.cfg.get('stationary_look_limit',0):
                 if self.look_anchor is None:
@@ -893,6 +977,13 @@ class Mission(Node):
         approached = sum(record['confirmed'] and record['approached'] for record in records)
         if self.cfg['finish_on_all_approached'] and approached>=self.cfg['target_count']:
             self.finish('targets_complete')
+            return
+        if self.state == 'VERIFY_BEARING':
+            stamp = self.get_clock().now().nanoseconds*1e-9
+            if stamp-self.weak_look_times[self.weak_look_id] > 1.5 or self.robot_pose() is None:
+                self.state,self.last_select = 'EXPLORE',now
+            else:
+                self.face_goal()
             return
         if self.state == 'NAV_WAIT':
             self.zero_velocity()
@@ -1012,7 +1103,7 @@ class Mission(Node):
                 self.finish('action_acceptance_timeout')
                 return
             if self.state != 'CANCELING':
-                if self.goal is not None:
+                if self.goal is not None and self.goal[3]!='weak_look':
                     self.blocked.append((self.goal[:2],now))
                 self.state,self.cancel_next = 'CANCELING','EXPLORE'
                 self.cancel_action()
@@ -1023,6 +1114,12 @@ class Mission(Node):
             self.zero_velocity()
             return
         if self.state == 'OBSERVE':
+            if self.observe_from_stamp is not None and self.rgb_active is None:
+                if self.get_clock().now().nanoseconds*1e-9-self.observe_from_stamp < 3.:
+                    target = self.weak_observation_target()
+                    complete = 'approached' if self.goal[3]=='approach' else 'confirmed'
+                    if not any(r['id']==target and r[complete] for r in records):
+                        return
             if now >= self.observe_until:
                 if getattr(self,'rgb_active',None) is not None and self.approach_rgb_candidate(now):
                     return
@@ -1078,6 +1175,9 @@ class Mission(Node):
                         self.plan_diagnostic['rejection_reason']='latest_map_unreachable'
                         return
                 if goal is not None:
+                    if self.cfg.get('grouped_surface_scoring',False) and self.plan_diagnostic.get('goal_surfaces'):
+                        self.surface_attempts.append(self.plan_diagnostic['goal_surfaces'])
+                        self.surface_attempts = self.surface_attempts[-12:]
                     if self.plan_diagnostic.get('selection_policy') == 'passed_box_look':
                         self.attempted_box_backs.append((*self.plan_diagnostic['box_center'],
                                                          *self.plan_diagnostic['goal_surfaces'][0]))
@@ -1167,7 +1267,9 @@ class Mission(Node):
                                               self.cfg.get('frontier_block_radius',.65),self.detour_costmap,
                                               self.cfg['detour_side'],allow_detour,self.detour_reference_yaw,
                                               self.look_allowed(),self.cfg.get('corridor_forward',False),
-                                              tuple(self.attempted_box_backs))
+                                              tuple(self.attempted_box_backs),
+                                              surface_attempts=tuple(self.surface_attempts)
+                                              if self.cfg.get('grouped_surface_scoring',False) else None)
 
     def count_approach(self,goal):
         """Set a target aside after approach_attempt_limit visits in a row that never saw it.

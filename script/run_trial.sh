@@ -4,8 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 label="${1:?trial label required}"
 case "$label" in *[!a-z0-9_]*|'') exit 2;; esac
-trial="run/tuning_validation/$label"
-python3 src/experiments.py prepare "$label"
+seed_args=()
+if [ "$#" -gt 1 ]; then seed_args=(--seed "$2"); fi
+trial=$(python3 src/experiments.py prepare "$label" "${seed_args[@]}")
+label=${trial##*/}
 wall_timeout=$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1]))["settings"]["wall_timeout"]))' "$trial/manifest.json")
 trap 'docker stop osp-jazzy-gpu0 >/dev/null' EXIT
 docker stop osp-jazzy-gpu0 >/dev/null

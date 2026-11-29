@@ -421,9 +421,11 @@ def observed_surface_mask(surfaces,observations):
     return covered
 
 
-def camera_surface_evidence(grid,poses,max_range,oblique_walls=False):
+def camera_surface_evidence(grid,poses,max_range,oblique_walls=False,*,extra_surfaces=()):
     """Require consecutive processed views and a clear patch around the face."""
     surfaces = surface_samples(grid)
+    if len(extra_surfaces):
+        surfaces = np.vstack((surfaces,extra_surfaces))
     # Hough segment centers slide as SLAM fills a wall. Record its actually
     # visible occupied interval, not just one unstable representative center.
     min_cosine = .65
@@ -715,6 +717,134 @@ def surface_weights(grid,surfaces,compact_weight,oriented=False):
         if .3<min(extent) and max(extent)<3.5:
             weights[i] = compact_weight
     return weights
+
+
+def wall_return_faces(grid):
+    """Find short sides of protrusions connected to a mapped enclosing wall."""
+    import cv2
+    res = grid.resolution
+    occupied = grid.cells>=65
+    pixels = occupied.astype(np.uint8)*255
+    long = cv2.HoughLinesP(pixels,1,math.pi/180,max(10,round(1./res)),
+                           minLineLength=2.4/res,maxLineGap=.17/res)
+    if long is None:
+        return np.empty((0,4))
+    anchors = []
+    for x1,y1,x2,y2 in long[:,0]:
+        a,b = grid.world(y1,x1),grid.world(y2,x2)
+        length = np.linalg.norm(b-a)
+        tangent = (b-a)/length
+        normal = np.array([-tangent[1],tangent[0]])
+        points = np.linspace(a,b,max(6,round(length/.17)))[1:-1]
+        def known_free(side):
+            cells = [grid.index(*(p+side*.45*normal)) for p in points]
+            return np.mean([grid.inside(r,c) and 0<=grid.cells[r,c]<=25 for r,c in cells])
+        room_left,room_right = known_free(1.),known_free(-1.)
+        # An interior furniture row can have open space on both sides.
+        if max(room_left,room_right)>.65 and min(room_left,room_right)<.20:
+            anchors.append((a,tangent,normal if room_left>room_right else -normal,length))
+    if not anchors:
+        return np.empty((0,4))
+    short = cv2.HoughLinesP(pixels,1,math.pi/180,max(4,round(.25/res)),
+                            minLineLength=.25/res,maxLineGap=.085/res)
+    if short is None:
+        return np.empty((0,4))
+    faces = []
+    for x1,y1,x2,y2 in short[:,0]:
+        a,b = grid.world(y1,x1),grid.world(y2,x2)
+        length = np.linalg.norm(b-a)
+        if not .29<=length<=1.25:
+            continue
+        direction = (b-a)/length
+        for start,tangent,inward,span in anchors:
+            if abs(direction@tangent)>.24:
+                continue
+            offsets = np.array([a-start,b-start])
+            depth = offsets@inward
+            near = int(np.argmin(depth))
+            along = float(offsets[near]@tangent)
+            if abs(depth[near])>.16 or depth[1-near]<.31 or not -.25<=along<=span+.25:
+                continue
+            # Choose the middle of the side, away from the wall and its corner.
+            point = a+.5*(b-a)
+            for normal in (tangent,-tangent):
+                r,c = grid.index(*(point+.17*normal))
+                if grid.inside(r,c) and 0<=grid.cells[r,c]<=25:
+                    faces.append((*point,*normal))
+            break
+    return deduplicate_surfaces(np.asarray(faces,dtype=float).reshape(-1,4))
+
+
+def dense_surface_bands(grid,surfaces,compact):
+    """Detect small face fragments supported by a longer row of occupancy."""
+    rows,cols = np.nonzero(grid.cells>=65)
+    points = grid.world(rows,cols).T
+    bands = np.zeros(len(surfaces),dtype=bool)
+    for i in np.flatnonzero(compact):
+        point,normal = surfaces[i,:2],surfaces[i,2:]
+        tangent = np.array([-normal[1],normal[0]])
+        delta = points-point
+        local = delta[np.max(abs(delta),axis=1)<2.45]
+        for axis,across in ((tangent,normal),(normal,tangent)):
+            along = (local@axis)[abs(local@across)<.68]
+            # Require support on both sides. Single box edges and scattered
+            # table legs do not cover enough bins of the row.
+            filled = [len(np.unique(np.floor(side/.20)))
+                      for side in (along[(along>.64)&(along<2.20)],
+                                   -along[(along<-.64)&(along>-2.20)])]
+            if min(filled)>=3 and sum(filled)>=9:
+                bands[i] = True
+                break
+    return bands
+
+
+def supported_box_faces(grid,surfaces,candidates,boxes):
+    """Find compact obstacles with two perpendicular solid edges in the scan map."""
+    supported = np.zeros(len(surfaces),dtype=bool)
+    indices = np.flatnonzero(candidates)
+    if not len(indices) or not boxes:
+        return supported
+    distance = ndimage.distance_transform_edt(grid.cells<65)*grid.resolution
+    fractions = np.linspace(-.36,.36,5)
+    for faces in boxes:
+        spans = [np.linalg.norm(faces[i][0]-faces[i+1][0]) for i in (0,2)]
+        if min(spans)<.35 or max(spans)>1.25:
+            continue
+        solid,open_side = [],[]
+        for i,(point,normal) in enumerate(faces):
+            tangent = np.array([-normal[1],normal[0]])
+            taps = point+fractions[:,None]*spans[1-i//2]*tangent
+            edge = [grid.index(*tap) for tap in taps]
+            exterior = [grid.index(*(tap+.15*normal)) for tap in taps]
+            solid.append(sum(grid.inside(*cell) and distance[cell]<=.075 for cell in edge)>=4)
+            open_side.append(sum(grid.inside(*cell) and 0<=grid.cells[cell]<=25 for cell in exterior)>=4)
+        for i,(point,normal) in enumerate(faces):
+            opposite_axis = 2*(1-i//2)
+            if solid[i] and open_side[i] and any(solid[opposite_axis:opposite_axis+2]):
+                close = np.linalg.norm(surfaces[indices,:2]-point,axis=1)<.18
+                aligned = surfaces[indices,2:]@normal>.94
+                supported[indices[close & aligned]] = True
+    return supported
+
+
+def grouped_face_rewards(grid,surfaces,compact,returns,wall_novelty,attempts,*,boxes=()):
+    """Keep nearby fragments of a furniture row from repeatedly earning object credit."""
+    bands = dense_surface_bands(grid,surfaces,compact & ~returns)
+    bands &= ~supported_box_faces(grid,surfaces,bands,boxes)
+    regions = np.zeros(len(surfaces))
+    repeated_faces = np.zeros(len(surfaces))
+    for visit in attempts:
+        previous = np.asarray(visit)
+        separation = np.linalg.norm(surfaces[:,None,:2]-previous[None,:,:2],axis=2)
+        regions += np.any(separation<1.15,axis=1)
+        aligned = surfaces[:,2:]@previous[:,2:].T>.94
+        repeated_faces += np.any((separation<.40)&aligned,axis=1)
+    isolated = compact & ~bands & ~returns
+    objects = np.where(isolated,6./(1.+.75*repeated_faces),0.)
+    objects[returns] = 7./(1.+repeated_faces[returns])
+    walls = np.where(~isolated & ~returns,(1.10+1.65*wall_novelty)/(1.+.70*regions),0.)
+    walls[bands] = (.55+.70*wall_novelty[bands])/(1.+2.*regions[bands])
+    return walls,objects,bands
 
 
 def exploration_utility(goal,robot,distance,gain,visual,visited,mapping_weight,gain_cap):
@@ -1051,7 +1181,8 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
                       object_completion_range=0.,confirmed_box_discount=1.,approach_views=(),observed_surfaces=None,
                       complete_nearby_object=False,global_object_revisit=False,face_revisit=None,object_commitment=None,region_sweep=None,simple_remaining=None,
                       frontier_block_radius=.65,detour_costmap=None,detour_side='either',
-                      allow_detour=True,detour_reference_yaw=None,allow_look=True,corridor_forward=False,attempted_backs=()):
+                      allow_detour=True,detour_reference_yaw=None,allow_look=True,corridor_forward=False,attempted_backs=(),
+                      *,surface_attempts=None):
     visibility = visible_surfaces if observed_surfaces is None else visible_surface_patches
     reachability = grid.reachable(robot[:2],clearance)
     r,c = grid.index(*robot[:2])
@@ -1115,7 +1246,7 @@ def plan_mission_goal(grid,robot,clearance,records,visited,blocked,inspected=(),
         goal,diagnostic = plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
             reachability,standoff,max_range,transit_views,observed_surfaces,
             mapping_weight,gain_cap,simple_remaining,diagnostic,frontier_block_radius,allow_look,attempted_backs,
-            sampled_surfaces=sampled_surfaces)
+            sampled_surfaces=sampled_surfaces,surface_attempts=surface_attempts)
         if goal is None and allow_detour and detour_costmap is not None and simple_remaining >= 20.:
             reference_yaw = robot[2] if detour_reference_yaw is None else detour_reference_yaw
             goal = detour_waypoint(grid,detour_costmap,robot,clearance,visited,blocked,
@@ -1548,8 +1679,17 @@ def corridor_waypoint(grid, robot, reachability, visited, blocked, blocked_radiu
 def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
                             reachability,standoff,max_range,transit_views,observed_surfaces,
                             mapping_weight,gain_cap,remaining,diagnostic,frontier_block_radius=.65,allow_look=True,attempted_backs=(),
-                            *,sampled_surfaces=None):
+                            *,sampled_surfaces=None,surface_attempts=None):
     """One global ranking; only actual camera evidence retires surface patches."""
+    structural_faces = np.empty((0,4))
+    if surface_attempts is not None:
+        if sampled_surfaces is None:
+            boxes = []
+            sampled_surfaces = surface_samples(grid,boxes),boxes
+        base,boxes = sampled_surfaces
+        structural_faces = wall_return_faces(grid)
+        returns = structural_faces[~observed_surface_mask(structural_faces,base)]
+        sampled_surfaces = np.vstack((base,returns)),boxes
     inspections,surfaces,covered,available=inspection_candidates(
         grid,robot[:2],clearance,inspected,blocked,reachability,standoff,max_range,
         paired_box_views=True,transit_views=transit_views,observed_surfaces=observed_surfaces,
@@ -1560,6 +1700,7 @@ def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
     frontiers=frontier_candidates(grid,robot[:2],reachability,blocked,frontier_block_radius)
     occluders=ndimage.binary_dilation(grid.cells>=65)
     compact=surface_weights(grid,surfaces,3.,oriented=True)>1.
+    returns = observed_surface_mask(surfaces,structural_faces)
     # Spatial novelty is measured against camera-covered wall patches, not
     # robot visits, map exploration, elapsed time, or simulator truth.
     wall_novelty=np.ones(len(surfaces))
@@ -1568,6 +1709,9 @@ def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
         separation=np.linalg.norm(surfaces[:,None,:2]-seen_walls[None,:,:2],axis=2)
         separation[surfaces[:,2:]@seen_walls[:,2:].T<.94]=np.inf
         wall_novelty=np.minimum(separation.min(axis=1),3.)/3.
+    if surface_attempts is not None:
+        wall_rewards,object_rewards,bands = grouped_face_rewards(
+            grid,surfaces,compact,returns,wall_novelty,surface_attempts,boxes=boxes)
     options=[]
     out_of_time=0
     for goal in inspections+frontiers:
@@ -1592,13 +1736,22 @@ def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
         object_faces=int(np.count_nonzero(visible & compact))
         novelty=float(wall_novelty[visible & ~compact].max()) if wall_views else 0.
         visual_reward=2.*wall_views+6.*math.sqrt(min(object_faces,2))
-        reward=visual_reward+mapping_weight*min(gain,gain_cap)
         repeats=sum(math.exp(-np.linalg.norm(np.asarray(goal[:2])-p)**2/.5) for p in visited)
-        score=reward/(cost+5.*repeats)+.09*novelty
+        if surface_attempts is not None:
+            wall_reward = float(wall_rewards[visible].max()) if visible.any() else 0.
+            useful = np.sort(object_rewards[visible])[-2:]
+            visual_reward = wall_reward+float(np.linalg.norm(useful))
+            wall_views = int(wall_reward>0.)
+            object_faces = int(np.count_nonzero(visible & (object_rewards>0.) & ~returns))
+        reward=visual_reward+mapping_weight*min(gain,gain_cap)
+        score=reward/(cost+5.*repeats)+(0. if surface_attempts is not None else .09*novelty)
         options.append((score,goal,gain,visible,distance,cost,wall_views,object_faces,visual_reward,novelty))
     diagnostic.update(selection_policy='simple_global',score_version='wall_region_utility',frontier_candidates=len(frontiers),
         surface_candidates=len(inspections),feasible_candidates=len(options),out_of_time_candidates=out_of_time,
         reachable_surface_samples=int(available.sum()),observed_surface_samples=int((covered&available).sum()))
+    if surface_attempts is not None:
+        diagnostic.update(score_version='grouped_surface_utility',
+                          wall_return_candidates=int((available & returns & ~covered).sum()))
     if not options:
         return None,diagnostic
     score,goal,gain,visible,distance,cost,wall_views,object_faces,visual_reward,novelty=max(options,key=lambda item:item[0])
@@ -1606,4 +1759,7 @@ def plan_simple_exploration(grid,robot,clearance,visited,blocked,inspected,
         expected_new_surface_samples=int(visible.sum()),goal_distance_m=distance,
         estimated_seconds=cost,wall_region_novelty=novelty,wall_views=wall_views,object_faces=object_faces,visual_reward=visual_reward,
         goal_surfaces=surfaces[visible].tolist())
+    if surface_attempts is not None:
+        diagnostic.update(selected_wall_returns=surfaces[returns & visible].tolist(),
+                          selected_band_faces=int((bands & visible).sum()))
     return goal,diagnostic

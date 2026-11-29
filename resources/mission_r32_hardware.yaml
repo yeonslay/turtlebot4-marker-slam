@@ -124,6 +124,7 @@ mission:
     face_revisit_bounded: false
     corridor_forward: true
     simple_exploration: true
+    grouped_surface_scoring: true
 recorder:
   ros__parameters:
     output_directory: run
@@ -136,11 +137,11 @@ navigation_tuning:
     transform_wait_timeout: 0.5
     inflation_radius: 0.35
     max_linear_speed: 0.306
-    max_angular_speed: 0.85
+    max_angular_speed: 0.80
     max_linear_acceleration: 3.0
     max_linear_deceleration: 3.0
     max_angular_acceleration: 4.0
-    spin_max_angular_speed: 0.80
+    spin_max_angular_speed: 0.75
     spin_angular_acceleration: 1.0
     # MPPI starts turning to the goal heading this close to the goal (vendor
     # 0.5 m). Keep it below mission.settled_arrival_radius.

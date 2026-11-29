@@ -11,7 +11,7 @@ setup(
          'resources/mission.launch.py', 'resources/mission.rviz', 'resources/simulation.launch.py',
          'resources/simulation.yaml', 'resources/demo_simulation.yaml', 'resources/demo_mixed_simulation.yaml',
          'resources/demo_boxes_walls.yaml', 'resources/demo_chairs.yaml',
-         'resources/demo_nochairs_control.yaml']),
+         'resources/demo_nochairs_control.yaml', 'resources/demo_sidewalls_column.yaml']),
     ],
     install_requires=['setuptools', 'numpy', 'scipy', 'PyYAML'],
     zip_safe=True, maintainer='OSP Team', maintainer_email='osp@example.com',

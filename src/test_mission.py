@@ -20,7 +20,7 @@ def mission():
     source = ast.parse(Path(__file__).with_name('mission.py').read_text())
     definition = next(n for n in source.body if isinstance(n,ast.ClassDef) and n.name == 'Mission')
     clock = SimpleNamespace(now=100.0)
-    namespace = dict(Node=object,np=np,json=json,math=math,time=SimpleNamespace(monotonic=lambda:clock.now),
+    namespace = dict(Node=object,np=np,json=json,math=math,TargetRegistry=TargetRegistry,time=SimpleNamespace(monotonic=lambda:clock.now),
         camera_surface_evidence=camera_surface_evidence,connected_nav_cells=connected_nav_cells,
         observed_surface_mask=observed_surface_mask,marker_detection_range=marker_detection_range,
         nav_start_problem=nav_start_problem,GoalStatus=SimpleNamespace(STATUS_SUCCEEDED=4),
@@ -48,6 +48,9 @@ def mission():
     node.get_clock = lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=100_000_000_000))
     node.candidate_cooldown = {}
     node.rgb_candidate_cooldown = {}
+    node.weak_bearing_history,node.weak_look_times = {},{}
+    node.weak_look_id,node.weak_registry,node.observe_from_stamp = None,None,None
+    node.plan_diagnostic = {}
     node.blocked,node.visited = [],[]
     node.approach_views = []
     node.inspected = []
@@ -626,8 +629,10 @@ def test_rgb_bearing_does_not_drive_into_unknown_or_use_stale_candidate(mission)
     assert not node.approach_rgb_candidate(clock.now+4.)
 
 
-def test_two_rgb_bearings_start_approach_without_inventing_position(mission):
+@pytest.mark.parametrize('gap, starts_approach', [(0.1, True), (3.234, True), (3.501, False)])
+def test_two_rgb_bearings_start_approach_without_inventing_position(mission, gap, starts_approach):
     node,clock = mission
+    node.get_clock = lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=round(clock.now*1e9)))
     node.cfg['rgb_candidate_approach']=True
     node.rgb_candidates={}
     node.rgb_active=None
@@ -636,12 +641,91 @@ def test_two_rgb_bearings_start_approach_without_inventing_position(mission):
                  bearings=[dict(id=7,yaw=.1)],stamp=99.8)
     node.on_observations(SimpleNamespace(data=json.dumps(payload)))
     assert node.state=='NAVIGATE' and node.rgb_active is None and 'cancel' not in node.events
-    payload['stamp']=99.9;clock.now=100.1
+    payload['stamp'] += gap
+    clock.now += gap
     node.on_observations(SimpleNamespace(data=json.dumps(payload)))
+    if not starts_approach:
+        assert node.state=='NAVIGATE' and node.rgb_active is None and 'cancel' not in node.events
+        assert not node.registry.records()
+        return
     assert node.state=='CANCELING' and node.rgb_active==7
     assert 'cancel' in node.events and not node.registry.records()
     node.action_done(False)
     assert node.state=='OBSERVE' and node.observe_until==clock.now
+
+
+def thin_frame(node,stamp,angle=.3,position=None,robot_x=0.,robot_yaw=0.,marker_id=15):
+    node.get_clock=lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=round(stamp*1e9)))
+    payload=dict(frame='map',stamp=stamp,robot=[robot_x,0.,0.],robot_yaw=robot_yaw,
+                 ids=[],detections=[],bearings=[],weak_bearings=[dict(id=marker_id,yaw=angle)],
+                 weak_detections=[] if position is None else [dict(id=marker_id,point=position)])
+    node.on_observations(SimpleNamespace(data=json.dumps(payload)))
+
+
+def test_thin_margin_only_turns_once_after_independent_consistent_bearings(mission):
+    node,clock=mission
+    node.cfg['rgb_candidate_approach']=True
+    node.rgb_active=None
+    node.rgb_candidates={}
+    node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    node.spin_action=object()
+    commands=[]
+    node.send_action=lambda client,goal,kind:commands.append((client,kind,goal.target_yaw))
+    for stamp,angle in [(99.,.1),(99.,.1),(99.2,.5),(99.8,.3),(100.,.33)]:
+        thin_frame(node,stamp,angle)
+    assert node.state=='NAVIGATE' and not node.events
+    thin_frame(node,100.1,.31)
+    assert node.state=='CANCELING' and node.events==['cancel'] and not commands
+    node.goal_handle=None
+    node.action_done(False)
+    node.tick()
+    assert commands==[(node.spin_action,'look',pytest.approx(.31))]
+    node.action_kind='look'
+    node.action_done(True)
+    assert node.state=='OBSERVE' and node.rgb_active is None and not node.registry.records()
+    for stamp in (100.2,100.4,100.6):
+        thin_frame(node,stamp,robot_yaw=.3)
+    node.state='EXPLORE'
+    for stamp in (110.,110.2,110.4):
+        thin_frame(node,stamp)
+    assert len(commands)==1 and node.state=='EXPLORE' and not node.registry.records()
+
+
+def test_thin_position_requires_settled_centered_recheck_then_targeted_close_visit(mission):
+    node,clock=mission
+    node.cfg['rgb_candidate_approach']=True
+    node.rgb_active=None
+    node.rgb_candidates={}
+    node.registry=TargetRegistry(min_hits=5)
+    node.stable_since=clock.now-1.
+    for stamp in (99.6,99.8,100.):
+        thin_frame(node,stamp,angle=0.,position=[3.,0.])
+    assert node.state=='VERIFY_BEARING' and not node.registry.records()
+    node.tick()
+    assert node.state=='OBSERVE'
+    thin_frame(node,100.1,angle=.4,position=[3.,0.])
+    thin_frame(node,100.2,angle=0.,position=[3.,0.],marker_id=32)
+    node.stable_since=None
+    thin_frame(node,100.3,angle=0.,position=[3.,0.])
+    assert not node.weak_registry.records()
+    node.stable_since=clock.now-1.
+    for stamp in (100.4,100.5,100.6,100.7):
+        thin_frame(node,stamp,angle=0.,position=[3.,0.])
+    assert not node.registry.records()  # The planner sees no partial weak track.
+    thin_frame(node,100.8,angle=0.,position=[3.,0.])
+    record,=node.registry.records()
+    assert record['id']==15 and record['confirmed'] and not record['approached']
+    node.state='NAVIGATE'
+    node.goal=(1.4,0.,0.,'approach')
+    node.plan_diagnostic={'approach_target':15}
+    for stamp in (102.,102.1,102.2):
+        thin_frame(node,stamp,angle=0.,position=[3.,0.],robot_x=1.4)
+        thin_frame(node,stamp,angle=.5,marker_id=32)
+    assert node.state=='NAVIGATE' and not node.registry.records()[0]['approached']
+    node.observe_arrival()
+    for stamp in (102.3,102.4,102.5,102.6,102.7):
+        thin_frame(node,stamp,angle=0.,position=[3.,0.],robot_x=1.4)
+    assert node.registry.records()[0]['approached']
 
 
 def test_first_metric_candidate_shares_the_rgb_retry_cooldown(mission):

@@ -24,11 +24,16 @@ def tf_parts(tf):
     return [t.x,t.y,t.z], [q.x,q.y,q.z,q.w]
 
 
-def has_white_margin(image,polygon,min_edge=MARKER_MIN_EDGE_PX):
-    """Require a visible light paper margin around all four black marker edges."""
+def shortest_edge(polygon):
     polygon = np.asarray(polygon,dtype=np.float32).reshape(4,2)
-    if np.min(np.linalg.norm(polygon-np.roll(polygon,1,axis=0),axis=1)) < min_edge:
-        return False
+    return np.min(np.linalg.norm(polygon-np.roll(polygon,1,axis=0),axis=1))
+
+
+def margin_grade(image,polygon,min_edge,*,narrow=False):
+    """Return 4 for a complete rim, 3 for three clear narrow sides, otherwise 0."""
+    polygon = np.asarray(polygon,dtype=np.float32).reshape(4,2)
+    if shortest_edge(polygon) < min_edge:
+        return 0
     # ORIGINAL has seven cells including its black border. Sample half a cell
     # outside it; this rejects rectangular scene edges without banning any ID.
     mapping = cv2.getPerspectiveTransform(polygon,np.float32([[8,8],[64,8],[64,64],[8,64]]))
@@ -36,32 +41,112 @@ def has_white_margin(image,polygon,min_edge=MARKER_MIN_EDGE_PX):
     patch = cv2.warpPerspective(gray,mapping,(72,72),borderValue=0)
     low,high = np.quantile(patch[8:64,8:64],[.1,.9])
     if high-low < 40:
-        return False
+        return 0
     threshold = (low+high)/2
+    if narrow:
+        # The decoded outline can fall on either side of a narrow paper rim.
+        # Search across it, staying within half the black border cell on the inside.
+        edges = ((patch[4:13,14:59],patch[0,14:59]),(patch[60:69,14:59],patch[-1,14:59]),
+                 (patch[14:59,4:13].T,patch[14:59,0]),(patch[14:59,60:69].T,patch[14:59,-1]))
+        coverage = []
+        for strip,backing in edges:
+            peak = strip.max(axis=0)
+            # A subpixel rim blends with its backing; it must still make a
+            # distinct local peak relative to both the black marker and backing.
+            bright = (peak > threshold) | ((peak > low+.30*(high-low)) & (peak > backing+.15*(high-low)))
+            coverage.append(np.mean(bright))
+        if min(coverage) >= .8:
+            return 4
+        return 3 if sum(fraction >= .9 for fraction in coverage) >= 3 else 0
     strips = [patch[3:6,8:64],patch[66:69,8:64],patch[8:64,3:6],patch[8:64,66:69]]
-    return all(np.mean(strip > threshold) >= .8 for strip in strips)
+    return 4 if all(np.mean(strip > threshold) >= .8 for strip in strips) else 0
 
 
-def read_marker_candidates(image, detect, retry_upscaled):
-    """Require a paper margin for bearing candidates and a larger quad for positions."""
-    def decode(frame, scale):
-        corners, ids, _ = detect(frame)
+def has_white_margin(image,polygon,min_edge=MARKER_MIN_EDGE_PX,*,narrow=False):
+    return margin_grade(image,polygon,min_edge,narrow=narrow) == 4
+
+
+def thin_marker_detector(dictionary):
+    # OpenCV 4.6 can merge the paper outline with the black marker outline
+    # before decoding. Keep close contours distinct for the weak-only retry.
+    if hasattr(cv2.aruco,'ArucoDetector'):
+        params = cv2.aruco.DetectorParameters()
+        params.minMarkerDistanceRate = .01
+        return cv2.aruco.ArucoDetector(dictionary,params).detectMarkers
+    params = cv2.aruco.DetectorParameters_create()
+    params.minMarkerDistanceRate = .01
+    return lambda frame: cv2.aruco.detectMarkers(frame,dictionary,parameters=params)
+
+
+def recover_thin_candidates(image,rejected,detect,known_ids):
+    # Limit the cost in clutter: retry the three largest rejected quads, each
+    # as a small crop. Coordinates and size gates always refer to the source.
+    boxes = [cv2.boundingRect(p) for p in rejected if shortest_edge(p) >= 16]
+    for x,y,w,h in sorted(boxes,key=lambda box:box[2]*box[3],reverse=True)[:3]:
+        pad = max(6,round(.2*max(w,h)))
+        left,top = max(0,x-pad),max(0,y-pad)
+        crop = image[top:y+h+pad,left:x+w+pad]
+        height,width = crop.shape[:2]
+        scale = min(1.,160/max(height,width))
+        if scale < 1:
+            crop = cv2.resize(crop,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+        corners,ids,_ = detect(crop)
         if ids is None:
-            return []
-        return [(int(i), p / scale) for i, p in zip(ids.flatten(), corners)]
+            continue
+        for value,p in zip(ids.flatten(),corners):
+            marker_id = int(value)
+            if marker_id in known_ids:
+                continue
+            polygon = p*np.float32([width/crop.shape[1],height/crop.shape[0]])+np.float32([left,top])
+            yield marker_id,polygon
 
-    decoded = decode(image, 1)
+
+def read_marker_candidates(image, detect, retry_upscaled, *, weak_candidates=None, thin_detect=None):
+    """Read strict bearings and positions; collect thin-margin candidates separately."""
+    def decode(frame, scale):
+        corners,ids,rejected = detect(frame)
+        decoded = [] if ids is None else [(int(i),p/scale) for i,p in zip(ids.flatten(),corners)]
+        return decoded,rejected
+
+    decoded,rejected = decode(image,1)
     bearings = dict(decoded)
     # Preserve the position pipeline's original decision to retry at 2x.
     qualified = [(i, p) for i, p in decoded if has_white_margin(image, p, min_edge=8)]
     if retry_upscaled and not qualified:
         enlarged = cv2.resize(image, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-        decoded = decode(enlarged, 2)
+        decoded,_ = decode(enlarged,2)
         for i, p in decoded:
             bearings.setdefault(i, p)
         qualified = [(i, p) for i, p in decoded if has_white_margin(image, p, min_edge=8)]
         bearings.update(qualified)
-    return [(i,p) for i,p in bearings.items() if has_white_margin(image,p,min_edge=8)], [(i,p) for i,p in qualified if has_white_margin(image,p)]
+    strict_bearings = []
+    qualified_ids = {i for i,_ in qualified}
+    known_ids = qualified_ids.copy()
+    if weak_candidates is not None:
+        known_ids.update(i for i,_ in weak_candidates)
+    three_sided = {}
+
+    def collect_weak(marker_id,polygon):
+        grade = margin_grade(image,polygon,16,narrow=True)
+        if grade == 4:
+            known_ids.add(marker_id)
+            weak_candidates.append((marker_id,polygon))
+        elif grade == 3:
+            # A later crop of the same ID may still supply a full, measurable rim.
+            three_sided.setdefault(marker_id,polygon)
+
+    for marker_id,polygon in bearings.items():
+        if has_white_margin(image,polygon,min_edge=8):
+            strict_bearings.append((marker_id,polygon))
+            known_ids.add(marker_id)
+        elif weak_candidates is not None and marker_id not in known_ids:
+            collect_weak(marker_id,polygon)
+    if weak_candidates is not None:
+        if thin_detect is not None:
+            for marker_id,polygon in recover_thin_candidates(image,rejected,thin_detect,known_ids):
+                collect_weak(marker_id,polygon)
+        weak_candidates.extend((i,p) for i,p in three_sided.items() if i not in known_ids)
+    return strict_bearings, [(i,p) for i,p in qualified if has_white_margin(image,p)]
 
 
 class Perception(Node):
@@ -105,6 +190,7 @@ class Perception(Node):
         self.dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_ARUCO_ORIGINAL)
         self.detector = (cv2.aruco.ArucoDetector(self.dictionary,cv2.aruco.DetectorParameters())
                          if hasattr(cv2.aruco,'ArucoDetector') else None)
+        self.thin_detector = thin_marker_detector(self.dictionary)
         self.get_logger().info('ArUco ORIGINAL ready; no learned model. Waiting for synchronized sensors.')
 
     def on_info(self,msg):
@@ -121,6 +207,18 @@ class Perception(Node):
             rgb,ranger = self.pending_pair
             self.pending_pair = None
             self.on_pair(rgb,ranger)
+
+    def camera_ray(self,polygon,k):
+        center = np.mean(polygon.reshape(4,2),axis=0).astype(float).reshape(1,1,2)
+        if self.cfg['rgb_rectified']:
+            return np.linalg.solve(k,[*center.flatten(),1.0])
+        if self.info.distortion_model in ('plumb_bob','rational_polynomial'):
+            xy = cv2.undistortPoints(center,k,np.array(self.info.d))
+        elif self.info.distortion_model == 'equidistant':
+            xy = cv2.fisheye.undistortPoints(center,k,np.array(self.info.d))
+        else:
+            return None
+        return np.array([*xy.flatten(),1.0])
 
     def on_pair(self,rgb,ranger):
         now = time.monotonic()
@@ -152,25 +250,20 @@ class Perception(Node):
         image = self.bridge.imgmsg_to_cv2(rgb,'bgr8')
         detect = (self.detector.detectMarkers if self.detector is not None
                   else lambda frame: cv2.aruco.detectMarkers(frame, self.dictionary))
-        rgb_candidates, metric_candidates = read_marker_candidates(image, detect, self.cfg.get('retry_upscaled', False))
+        weak_candidates = []
+        rgb_candidates,metric_candidates = read_marker_candidates(
+            image,detect,self.cfg.get('retry_upscaled',False),weak_candidates=weak_candidates,
+            thin_detect=self.thin_detector)
         sensor_to_base = self.lookup(self.cfg['base_frame'],rgb.header.frame_id,rgb.header.stamp)
         if sensor_to_base is None:
             return
-        bearings = []
-        for marker_id,polygon in rgb_candidates:
-            center = np.mean(polygon.reshape(4,2),axis=0).astype(float).reshape(1,1,2)
-            if self.cfg['rgb_rectified']:
-                ray = np.linalg.solve(k,[*center.flatten(),1.0])
-            elif self.info.distortion_model in ('plumb_bob','rational_polynomial'):
-                xy = cv2.undistortPoints(center,k,np.array(self.info.d)).flatten()
-                ray = np.array([xy[0],xy[1],1.0])
-            elif self.info.distortion_model == 'equidistant':
-                xy = cv2.fisheye.undistortPoints(center,k,np.array(self.info.d)).flatten()
-                ray = np.array([xy[0],xy[1],1.0])
-            else:
-                continue
-            ray = rotation(base_to_map[1]) @ rotation(sensor_to_base[1]) @ ray
-            bearings.append(dict(id=marker_id,yaw=float(np.arctan2(ray[1],ray[0]))))
+        bearings,weak_bearings = [],[]
+        for candidates,output in ((rgb_candidates,bearings),(weak_candidates,weak_bearings)):
+            for marker_id,polygon in candidates:
+                ray = self.camera_ray(polygon,k)
+                if ray is not None:
+                    ray = rotation(base_to_map[1]) @ rotation(sensor_to_base[1]) @ ray
+                    output.append(dict(id=marker_id,yaw=float(np.arctan2(ray[1],ray[0]))))
         depths, points = None,None
         if self.cfg['localization_mode'] == 'depth':
             if (ranger.width,ranger.height) != (rgb.width,rgb.height):
@@ -194,9 +287,13 @@ class Perception(Node):
             points = np.column_stack((ranges*np.cos(angles),ranges*np.sin(angles),np.zeros(len(ranges))))
             points[~good] = np.nan
             points = transform(points,*laser_to_base)
-        detections = []
+        detections,weak_detections = [],[]
         oversized = set()
-        for marker_id,polygon in metric_candidates:
+        range_candidates = list(metric_candidates)
+        weak_ids = {i for i,_ in weak_candidates}
+        if points is not None:
+            range_candidates.extend(weak_candidates)
+        for marker_id,polygon in range_candidates:
             polygon = polygon.reshape(4,2).astype(float)
             if depths is not None:
                 scale = .001 if ranger.encoding == '16UC1' else 1.0
@@ -204,16 +301,8 @@ class Perception(Node):
                 point = None if p is None else transform(p,*sensor_to_base)
                 depth = None if p is None else float(p[2])
             else:
-                center = np.mean(polygon,axis=0).reshape(1,1,2)
-                if self.cfg['rgb_rectified']:
-                    ray = np.linalg.solve(k,[*center.flatten(),1.0])
-                elif self.info.distortion_model in ('plumb_bob','rational_polynomial'):
-                    xy = cv2.undistortPoints(center,k,np.array(self.info.d)).flatten()
-                    ray = np.array([xy[0],xy[1],1.0])
-                elif self.info.distortion_model == 'equidistant':
-                    xy = cv2.fisheye.undistortPoints(center,k,np.array(self.info.d)).flatten()
-                    ray = np.array([xy[0],xy[1],1.0])
-                else:
+                ray = self.camera_ray(polygon,k)
+                if ray is None:
                     continue
                 along_axis = 1/np.linalg.norm(ray)
                 ray = rotation(sensor_to_base[1]) @ ray
@@ -229,12 +318,19 @@ class Perception(Node):
                 oversized.add(int(marker_id))
                 continue
             mapped = transform(point,*base_to_map)
-            detections.append(dict(id=int(marker_id),point=mapped.tolist(),size=size))
+            detection = dict(id=int(marker_id),point=mapped.tolist(),size=size)
+            if marker_id in weak_ids:
+                if has_white_margin(image,polygon,min_edge=24,narrow=True):
+                    weak_detections.append(detection)
+            else:
+                detections.append(detection)
         seen = [i for i, _ in metric_candidates if i not in oversized]
         bearings = [b for b in bearings if b['id'] not in oversized]
+        weak_bearings = [b for b in weak_bearings if b['id'] not in oversized]
         payload = dict(stamp=stamp.nanoseconds/1e9,frame=self.cfg['map_frame'],
                        robot=base_to_map[0],ids=seen,
-                       detections=detections,bearings=bearings,mode=self.cfg['localization_mode'],
+                       detections=detections,bearings=bearings,weak_bearings=weak_bearings,
+                       weak_detections=weak_detections,mode=self.cfg['localization_mode'],
                        fx=float(k[0,0]),oversized=sorted(oversized))
         heading = rotation(base_to_map[1])[:,0]
         payload['robot_yaw'] = float(np.arctan2(heading[1],heading[0]))

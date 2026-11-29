@@ -25,7 +25,7 @@ from rclpy.time import Time
 from rclpy.clock import ClockType
 from rclpy.duration import Duration
 
-from osp_project.perception import Perception, has_white_margin, read_marker_candidates
+from osp_project.perception import Perception, has_white_margin, read_marker_candidates, thin_marker_detector
 from osp_project.mission import Mission
 from osp_project.origin import OriginAnchor
 from osp_project.depth_obstacles import project_depth
@@ -90,9 +90,62 @@ def test_rgb_bearings_reject_small_and_unbordered_scene_decodes():
     small=np.float32([[[5,5],[11,5],[11,11],[5,11]]])
     no_margin=np.float32([[[20,20],[50,20],[50,50],[20,50]]])
     detect=lambda frame:([small,no_margin],np.array([[7],[15]]),[])
-    bearings,positions=read_marker_candidates(image,detect,False)
+    weak = []
+    bearings,positions=read_marker_candidates(image,detect,False,weak_candidates=weak)
     assert not bearings
     assert not positions
+    assert not weak
+
+
+@pytest.mark.parametrize('rim,masked_sides,strict_ids,weak_ids',[
+    (0,0,[],[]), (1,0,[],[15]), (2,0,[],[15]),
+    (2,1,[],[15]), (2,2,[],[]), (24,0,[15],[])])
+def test_thin_prints_are_separate_from_strict_decodes(rim,masked_sides,strict_ids,weak_ids):
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_ARUCO_ORIGINAL)
+    marker = (cv2.aruco.generateImageMarker(dictionary,15,48)
+              if hasattr(cv2.aruco,'generateImageMarker') else cv2.aruco.drawMarker(dictionary,15,48))
+    image = np.full((96,96),64,np.uint8)
+    image[24-rim:72+rim,24-rim:72+rim] = 245
+    image[24:72,24:72] = marker
+    if masked_sides >= 1:
+        image[:24,24:72] = 64
+    if masked_sides == 2:
+        image[24:72,:24] = 64
+    detect = (cv2.aruco.ArucoDetector(dictionary).detectMarkers if hasattr(cv2.aruco,'ArucoDetector')
+              else lambda frame: cv2.aruco.detectMarkers(frame,dictionary))
+    weak = []
+    bearings,positions = read_marker_candidates(image,detect,True,weak_candidates=weak,
+                                               thin_detect=thin_marker_detector(dictionary))
+    assert [i for i,_ in bearings] == strict_ids
+    assert [i for i,_ in positions] == strict_ids
+    assert [i for i,_ in weak] == weak_ids
+
+
+def test_full_thin_rim_from_crop_takes_precedence_over_three_sided_bearing():
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_ARUCO_ORIGINAL)
+    marker = (cv2.aruco.generateImageMarker(dictionary,15,48)
+              if hasattr(cv2.aruco,'generateImageMarker') else cv2.aruco.drawMarker(dictionary,15,48))
+    image = np.full((96,192),64,np.uint8)
+    for left in (24,120):
+        image[22:74,left-2:left+50] = 245
+        image[24:72,left:left+48] = marker
+    image[:24,24:72] = 64
+    first = np.float32([[[24,24],[71,24],[71,71],[24,71]]])
+    second = first+np.float32([96,0])
+
+    def decode_crop(crop):
+        y,x = np.nonzero(crop == 0)
+        polygon = np.float32([[[x.min(),y.min()],[x.max(),y.min()],
+                               [x.max(),y.max()],[x.min(),y.max()]]])
+        return [polygon],np.array([[15]]),[]
+
+    detect = lambda frame: ([first],np.array([[15]]),[second])
+    weak = []
+    bearings,positions = read_marker_candidates(image,detect,False,weak_candidates=weak,
+                                                thin_detect=decode_crop)
+    assert not bearings and not positions
+    assert [i for i,_ in weak] == [15]
+    np.testing.assert_allclose(weak[0][1],second)
 
 
 def test_real_mission_and_origin_nodes_initialize_without_ros_name_collisions():
@@ -144,8 +197,12 @@ def test_start_anchor_removes_existing_odometry_offset():
     assert [p.x,p.y,q.z,q.w] == pytest.approx([0.,0.,0.,1.],abs=1e-6)
 
 
-@pytest.mark.parametrize('delayed_tf',[False,True])
-def test_actual_perception_with_ros_images_scan_and_tf(delayed_tf):
+@pytest.mark.parametrize('delayed_tf,edge,rim,mask_top,distance,expected',[
+    (False,100,None,False,.6,'detections'),(True,100,None,False,.6,'detections'),
+    (False,100,3,False,.6,'weak_detections'),(False,20,1,False,.6,'weak_bearings'),
+    (False,100,3,True,.6,'weak_bearings'),
+    (False,100,3,False,2.,'oversized'),(False,100,3,True,2.,'oversized')])
+def test_actual_perception_with_ros_images_scan_and_tf(delayed_tf,edge,rim,mask_top,distance,expected):
     args = ['--ros-args','-p','max_sensor_future_offset:=0.1'] if delayed_tf else []
     rclpy.init(args=args)
     detector = Perception()
@@ -174,10 +231,15 @@ def test_actual_perception_with_ros_images_scan_and_tf(delayed_tf):
     else:
         broadcaster.sendTransform(transforms)
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_ARUCO_ORIGINAL)
-    marker = (cv2.aruco.generateImageMarker(dictionary,7,100)
-              if hasattr(cv2.aruco,'generateImageMarker') else cv2.aruco.drawMarker(dictionary,7,100))
-    pixels = np.full((240,320,3),255,np.uint8)
-    pixels[70:170,110:210] = marker[:,:,None]
+    marker = (cv2.aruco.generateImageMarker(dictionary,7,edge)
+              if hasattr(cv2.aruco,'generateImageMarker') else cv2.aruco.drawMarker(dictionary,7,edge))
+    pixels = np.full((240,320,3),255 if rim is None else 64,np.uint8)
+    y,x = 120-edge//2,160-edge//2
+    if rim is not None:
+        pixels[y-rim:y+edge+rim,x-rim:x+edge+rim] = 255
+    if mask_top:
+        pixels[:y,x:x+edge] = 64
+    pixels[y:y+edge,x:x+edge] = marker[:,:,None]
     image = CvBridge().cv2_to_imgmsg(pixels,'bgr8')
     image.header.frame_id = 'test_camera'
     info = CameraInfo()
@@ -192,9 +254,9 @@ def test_actual_perception_with_ros_images_scan_and_tf(delayed_tf):
     scan.range_min,scan.range_max = .1,12.
     # 100 px at fx=200 and 0.6 m is a 0.30 m marker, the real target size; a
     # wall at 2 m would make it 1 m wide and the size gate would reject it.
-    scan.ranges = [.6/math.cos(-.5+i/180) for i in range(181)]
+    scan.ranges = [distance/math.cos(-.5+i/180) for i in range(181)]
     deadline = time.monotonic()+10
-    observations = []
+    observation = None
     while time.monotonic() < deadline:
         stamp = source.get_clock().now()
         if delayed_tf:
@@ -211,18 +273,32 @@ def test_actual_perception_with_ros_images_scan_and_tf(delayed_tf):
             dynamic_broadcaster.sendTransform(transforms[0])
         for _ in range(10):
             executor.spin_once(timeout_sec=.01)
-        observations = [d for msg in received for d in json.loads(msg.data)['detections']]
-        if observations:
+        observation = next((data for data in map(json.loads,(msg.data for msg in received))
+                            if data[expected]),None)
+        if observation is not None:
             break
     source.destroy_subscription(subscription)
     executor.shutdown()
     source.destroy_node()
     detector.destroy_node()
     rclpy.shutdown()
-    assert observations, 'No synchronized metric detection through the real ROS pipeline'
-    assert observations[-1]['id'] == 7
-    assert observations[-1]['point'][:2] == pytest.approx([.6,0.],abs=.04)
-    assert observations[-1]['size'] == pytest.approx(.3,abs=.03)
+    assert observation is not None, f'No synchronized {expected} through the real ROS pipeline'
+    if expected == 'oversized':
+        assert observation['oversized'] == [7]
+        assert not any(observation[key] for key in ('bearings','weak_bearings','detections','weak_detections','ids'))
+        return
+    if expected.startswith('weak_'):
+        assert not any(observation[key] for key in ('bearings','detections','ids'))
+        assert [b['id'] for b in observation['weak_bearings']] == [7]
+        if expected == 'weak_bearings':
+            assert not observation['weak_detections']
+            return
+    else:
+        assert not observation['weak_bearings'] and not observation['weak_detections']
+    detection = observation[expected][0]
+    assert detection['id'] == 7
+    assert detection['point'][:2] == pytest.approx([.6,0.],abs=.04)
+    assert detection['size'] == pytest.approx(.3,abs=.04)
 
 
 def test_hardware_nav2_waits_for_delayed_tf_without_changing_obstacle_settings():
@@ -303,11 +379,11 @@ def test_hardware_launch_applies_tighter_clearance_and_inflation(tmp_path):
     controller=generated['controller_server']['ros__parameters']['FollowPath']
     smooth=generated['velocity_smoother']['ros__parameters']
     behavior=generated['behavior_server']['ros__parameters']
-    assert (controller['vx_max'],controller['wz_max'])==(.306,.85)
+    assert (controller['vx_max'],controller['wz_max'])==(.306,.80)
     assert (controller['ax_max'],controller['ax_min'],controller['az_max'])==(3.,-3.,4.)
-    assert smooth['max_velocity']==[.306,0.,.85]
+    assert smooth['max_velocity']==[.306,0.,.80]
     assert smooth['max_accel']==[3.,0.,4.] and smooth['max_decel']==[-3.,0.,-4.]
-    assert (behavior['max_rotational_vel'],behavior['rotational_acc_lim'])==(.80,1.)
+    assert (behavior['max_rotational_vel'],behavior['rotational_acc_lim'])==(.75,1.)
 
 
 def test_navigation_map_clears_only_confirmed_free_space():

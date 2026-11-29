@@ -81,11 +81,14 @@ def reassess():
         (original.parent/'evaluation_fixed_frame.json').write_text(json.dumps(revised,indent=2))
 
 
-def prepare(label):
+def prepare(label,seed=None):
     if Path('run/HANDOFF_PAUSE').exists():
         raise SystemExit('Experiments paused for handoff: remove run/HANDOFF_PAUSE when ready to resume.')
     matrix = yaml.safe_load(Path('resources/experiments.yaml').read_text())
     settings = dict(matrix['trials'][label])
+    if seed is not None:
+        settings['seed'] = seed
+        label = f'{label}_s{seed}'
     settings['mission'] = {**settings.get('mission',{}),**SIMULATION_MISSION_OVERRIDES}
     settings['wall_timeout'] = max(SIMULATION_WALL_TIMEOUT,int(settings.get('wall_timeout',SIMULATION_WALL_TIMEOUT)))
     output = Path(matrix['output'])/label
@@ -313,9 +316,12 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('command',choices=['prepare','progress','report','reassess','analyze','select'])
     parser.add_argument('label',nargs='?')
+    parser.add_argument('--seed',type=int,help='Override the prepare seed and suffix the run directory')
     args = parser.parse_args()
+    if args.seed is not None and (args.command != 'prepare' or args.seed < 0):
+        parser.error('--seed requires prepare and a nonnegative integer')
     if args.command == 'prepare':
-        prepare(args.label)
+        prepare(args.label,args.seed)
     elif args.command == 'progress':
         progress(args.label)
     elif args.command == 'reassess':

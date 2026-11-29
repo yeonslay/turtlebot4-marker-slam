@@ -47,6 +47,9 @@ def table_layout(scene):
 def chair_layout(scene):
     """Optional seated or pulled-out chairs; all dimensions are estimates in metres."""
     cfg = scene['furniture'].get('chairs', {})
+    if 'wall_placements' in cfg:
+        return [dict(name=f'chair_{i+1:02d}',table=None,sx=cfg['width'],sy=cfg['depth'],**seat)
+                for i,seat in enumerate(cfg['wall_placements'])]
     tables = {t['name']: t for t in table_layout(scene)}
     chairs = []
     jitter = cfg.get('jitter', {})
@@ -157,6 +160,117 @@ def chair_parts(scene):
     return parts
 
 
+PARKED_CHAIR_LOOP = ((-7.60,-4.43),(6.75,-4.43),(6.75,4.00),(-7.60,4.00),(-7.60,-4.43))
+
+
+def place_wall_chairs(scene,rng):
+    """Fit 92 chairs and 40 seated people around a clear four-sided loop."""
+    width,length = scene['room_size']
+    cfg = scene['furniture']['chairs']
+
+    def rectangle(body, sx=None, sy=None, offset=0.):
+        c,s = abs(math.cos(body['yaw'])),abs(math.sin(body['yaw']))
+        w,d = (body['sx'],body['sy']) if sx is None else (sx,sy)
+        return (body['x']+offset*math.sin(body['yaw']),body['y']-offset*math.cos(body['yaw']),
+                (c*w+s*d)/2,(s*w+c*d)/2)
+
+    def gap(a,b):
+        x,y,hx,hy = a
+        u,v,hu,hv = b
+        return max(abs(x-u)-hx-hu,abs(y-v)-hy-hv)
+
+    def loop_clear(shape):
+        x,y,hx,hy = shape
+        for (ax,ay),(bx,by) in zip(PARKED_CHAIR_LOOP,PARKED_CHAIR_LOOP[1:]):
+            dx = max(min(ax,bx)-(x+hx),x-hx-max(ax,bx),0.)
+            dy = max(min(ay,by)-(y+hy),y-hy-max(ay,by),0.)
+            if math.hypot(dx,dy) < .40:
+                return False
+        return True
+
+    fixtures = [rectangle(body) for body in [*scene['partitions'],*scene['obstacles'],*table_layout(scene)]]
+    if not all(map(loop_clear,fixtures)):
+        raise ValueError('Room furniture overlaps the reserved perimeter aisle')
+    # An opening beside the central north column lets the camera inspect its side.
+    column = next(body for body in scene['partitions'] if body['name']=='column_nc')
+    reserved_view = (column['x']+column['sx']/2+.80,column['y']-.19,.80,.46)
+    north,west = int(rng.integers(38,40)),int(rng.integers(13,16))
+    # Only the north wall has a second storage row. East/west remain single-file.
+    walls = [('north',north,(-9.32,9.32),0.,2),('south',64-north,(-9.32,9.32),math.pi,1),
+             ('west',west,(-4.88,4.88),math.pi/2,1),('east',28-west,(-4.88,4.88),-math.pi/2,1)]
+    reserved = [*fixtures,reserved_view]
+    seats,footprints = [],[]
+    for side,count,(low,high),yaw,rows in walls:
+        placed = 0
+        for row in range(rows):
+            inset = .33 + row*.62
+            for slide in np.arange(low+cfg['base_width']/2,high-cfg['base_width']/2+1e-6,.61):
+                if placed == count:
+                    break
+                if side == 'north':
+                    x,y = slide,length/2-inset
+                elif side == 'south':
+                    x,y = slide,-length/2+inset
+                elif side == 'west':
+                    x,y = -width/2+inset,slide
+                else:
+                    x,y = width/2-.4-inset,slide
+                seat = dict(x=float(x),y=float(y),yaw=yaw,wall=side,row=row+1)
+                shape = rectangle(seat,cfg['base_width'],cfg['base_depth'])
+                if (not loop_clear(shape) or any(gap(shape,box)<.035 for box in reserved)
+                        or any(gap(shape,box)<.02 for box in footprints)):
+                    continue
+                seats.append(seat)
+                footprints.append(shape)
+                placed += 1
+        if placed != count:
+            raise ValueError(f'{side} wall fits {placed} of {count} parked chairs')
+    priorities = rng.choice([wall[0] for wall in walls],2,replace=False)
+    order = sorted(range(len(seats)),key=lambda i:rng.random()/(1.7 if seats[i]['wall'] in priorities else 1.))
+    feet = []
+    for i in order:
+        footprint = rectangle(seats[i],.40,.27,.385)
+        if not loop_clear(footprint):
+            continue
+        others = [*footprints[:i],*footprints[i+1:],*reserved,*feet]
+        if any(gap(footprint,body)<.01 for body in others):
+            continue
+        seats[i]['occupied'] = True
+        feet.append(footprint)
+        if len(feet) == 40:
+            return seats
+    raise ValueError(f'Only {len(feet)} parked chairs have clearance for a seated person')
+
+
+def seated_person_parts(chairs):
+    """Approximate stationary seated silhouettes, with shins and shoes at robot height."""
+    clothes = ('.29 .36 .48 1','.55 .36 .25 1','.26 .38 .32 1','.45 .42 .38 1')
+    skin = ('.73 .57 .44 1','.52 .37 .27 1','.81 .65 .52 1')
+    parts = []
+    for i,chair in enumerate(chairs):
+        if not chair.get('occupied'):
+            continue
+        shirt,face = clothes[i%len(clothes)],skin[i%len(skin)]
+        lower = '.17 .19 .23 1'
+        local = [('hips',0.,-.03,.535,.34,.24,.12,lower),
+                 ('torso',0.,.015,.80,.37,.21,.43,shirt),
+                 ('neck',0.,.005,1.045,.105,.11,.11,face),
+                 ('head',0.,-.015,1.18,.16,.17,.20,face)]
+        for side in (-1,1):
+            local.extend([(f'thigh_{side}',side*.095,-.165,.515,.15,.32,.105,lower),
+                          (f'shin_{side}',side*.10,-.298,.258,.115,.115,.43,lower),
+                          (f'shoe_{side}',side*.10,-.38,.05,.13,.22,.09,'.12 .11 .10 1'),
+                          (f'upper_arm_{side}',side*.207,0.,.774,.095,.11,.29,shirt),
+                          (f'forearm_{side}',side*.20,-.105,.616,.087,.235,.082,face)])
+        angle = chair['yaw']
+        c,s = math.cos(angle),math.sin(angle)
+        for name,x,y,z,sx,sy,height,color in local:
+            parts.append(dict(name=f"{chair['name']}_person_{name}",
+                              x=chair['x']+c*x-s*y,y=chair['y']+s*x+c*y,z=z,
+                              sx=sx,sy=sy,height=height,yaw=angle,color=color,conservative_raster=True))
+    return parts
+
+
 def furniture_parts(scene):
     cfg = scene['furniture']
     parts = []
@@ -172,7 +286,10 @@ def furniture_parts(scene):
             point = np.array([table['x'],table['y']])+basis@[x,y]
             parts.append(dict(name=table['name']+'_'+name,x=float(point[0]),y=float(point[1]),
                               z=z,sx=sx,sy=sy,height=height,yaw=angle,color=color))
-    return parts+chair_parts(scene)
+    parts.extend(chair_parts(scene))
+    if 'wall_placements' in cfg.get('chairs',{}):
+        parts.extend(seated_person_parts(chair_layout(scene)))
+    return parts
 
 
 def furniture_xml(scene,output=None):

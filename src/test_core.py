@@ -802,6 +802,40 @@ def test_chair_jitter_is_repeatable_and_preserves_tables_and_capacity():
     assert chair_layout(scene)!=first
 
 
+@pytest.mark.parametrize('seed,column_side',[(6102,False),(7301,True)])
+def test_parked_chairs_leave_a_perimeter_and_reachable_marker_faces(seed,column_side):
+    from osp_project.demo_room import PARKED_CHAIR_LOOP, chair_layout
+    from sim_world import clear_frontal_view
+
+    template = load_scene(config_path='resources/demo_chairs.yaml')
+    template['randomization'].update(parked_chairs=True,column_marker_probability=1.)
+    scene = randomize_scene(template,seed)
+    chairs = chair_layout(scene)
+    assert len(chairs) == 92
+    assert sum(chair.get('occupied',False) for chair in chairs) == 40
+    assert all(chair['table'] is None for chair in chairs)
+    assert all(chair['row'] == 1 for chair in chairs if chair['wall'] in ('east','west'))
+
+    resolution = .05
+    xmin,_,ymin,_ = scene_bounds(scene)
+    cells = scene_grid(scene,resolution)
+    grid = Grid(cells,resolution,(xmin,ymin,0.))
+    clearance = ndimage.distance_transform_edt(np.pad(cells==0,1))[1:-1,1:-1]*resolution
+    for a,b in zip(PARKED_CHAIR_LOOP,PARKED_CHAIR_LOOP[1:]):
+        assert all(clearance[grid.index(*p)] >= .40 for p in np.linspace(a,b,400))
+    labels,_ = ndimage.label(clearance >= .30)
+    start = scene['robot_start_expected']
+    component = labels[grid.index(start['x'],start['y'])]
+    column, = [target for target in scene['targets'] if target['attached_to'].startswith('column_')]
+    wall, = [target for target in scene['targets'] if target['attached_to'].startswith('wall_')]
+    box, = [target for target in scene['targets']
+            if target['attached_to'] in {obstacle['name'] for obstacle in scene['obstacles']}]
+    assert (abs(math.cos(column['yaw'])) > .9) == column_side
+    for target in (column,wall,box):
+        assert clear_frontal_view(target,grid,labels,component)
+        assert target_hidden(scene,start,target,grid)
+
+
 def test_nochair_control_matches_calibrated_tables_without_changing_legacy_scene():
     from demo_room import table_layout,chair_layout,furniture_parts
     chairs = load_scene(config_path='resources/demo_chairs.yaml')
@@ -1578,6 +1612,67 @@ def test_balanced_geometry_does_not_treat_diagonal_wall_as_box():
     grid=Grid(cells,.05,(0.,0.,0.))
     face=np.array([[2.025,2.025,-math.sqrt(.5),math.sqrt(.5)]])
     assert surface_weights(grid,face,3.,oriented=True)[0]==1.
+
+
+def test_grouped_scoring_discounts_repeated_row_without_penalizing_unseen_box_or_wall_return():
+    from core import grouped_face_rewards
+    cells = np.zeros((150,180),dtype=int)
+    for c in range(19,108,9):
+        cells[30:38,c:c+6] = 100
+    cells[100:113,105:118] = 100
+    grid = Grid(cells,.05,(0.,0.,0.))
+    faces = np.array([[3.30,1.85,0.,1.],[3.74,1.85,0.,1.],
+                      [5.575,5.025,0.,-1.],[7.,6.,1.,0.]])
+    compact = np.array([True,True,True,False])
+    returns = np.array([False,False,False,True])
+    initial,priority,bands = grouped_face_rewards(grid,faces,compact,returns,np.ones(4),[])
+    repeated,other_priority,_ = grouped_face_rewards(grid,faces,compact,returns,np.ones(4),[[faces[0]]])
+    assert bands.tolist()==[True,True,False,False]
+    assert all(repeated[:2]<initial[:2])
+    assert priority.tolist()==[0.,0.,6.,7.]
+    assert np.array_equal(priority,other_priority)
+
+
+def test_grouped_scoring_keeps_supported_box_face_separate_from_nearby_chair_row():
+    from core import grouped_face_rewards, surface_samples
+    cells = np.zeros((140,180),dtype=int)
+    for col in range(22,155,9):
+        cells[60:65,col:col+3] = 100
+        cells[60:65,col+4:col+6] = 100
+    cells[73,85:98] = 100
+    cells[73:86,85] = 100
+    grid = Grid(cells,.05,(0.,0.,0.))
+    boxes = []
+    surface_samples(grid,boxes)
+    faces = np.array([[4.575,3.675,0.,-1.],[4.125,3.225,0.,1.]])
+    compact = np.ones(2,dtype=bool)
+    returns = np.zeros(2,dtype=bool)
+    novelty = np.ones(2)
+
+    _,_,original_bands = grouped_face_rewards(grid,faces,compact,returns,novelty,[])
+    first,credit,bands = grouped_face_rewards(grid,faces,compact,returns,novelty,[],boxes=boxes)
+    repeated,repeat_credit,_ = grouped_face_rewards(
+        grid,faces,compact,returns,novelty,[[faces[1]]],boxes=boxes)
+    assert original_bands.tolist()==[True,True]
+    assert bands.tolist()==[False,True]
+    assert credit.tolist()==repeat_credit.tolist()==[6.,0.]
+    assert repeated[1]<first[1]
+
+    # A sparse perpendicular edge does not establish a solid box.
+    cells[74:85,85] = 0
+    _,_,sparse_bands = grouped_face_rewards(grid,faces,compact,returns,novelty,[],boxes=boxes)
+    assert sparse_bands.tolist()==[True,True]
+
+
+def test_wall_return_sampling_includes_the_short_sides_of_an_attached_pillar():
+    from core import wall_return_faces
+    cells = np.zeros((160,160),dtype=int)
+    cells[134:,:] = -1
+    cells[133,8:153] = 100
+    cells[120:134,72:85] = 100
+    grid = Grid(cells,.05,(0.,0.,0.))
+    faces = wall_return_faces(grid)
+    assert any(abs(x-4.225)<.13 and 6.10<y<6.60 and nx>.8 for x,y,nx,_ in faces)
 
 
 def test_wall_novelty_prefers_unobserved_region_without_extra_scheduler(monkeypatch):

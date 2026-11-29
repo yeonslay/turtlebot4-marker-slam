@@ -99,15 +99,14 @@ def target_hidden(scene,pose,target,grid=None):
         behind = np.dot(position-face,normal) >= scene['randomization']['hidden_margin']
         if behind or not fitted_marker:
             return bool(behind)
-        if 'yaw' in pose:
-            delta = face-position
-            bearing = math.atan2(delta[1],delta[0])-pose['yaw']
-            heading_error = abs(math.atan2(math.sin(bearing),math.cos(bearing)))
-            angular_radius = math.asin(min(1.,half_paper/max(np.linalg.norm(delta),.001)))
-            # The RGB camera has a 66-degree horizontal FoV. Leave extra room
-            # for camera offset and the difference between expected and actual yaw.
-            if heading_error > math.radians(43.)+angular_radius:
-                return True
+    if 'yaw' in pose and (fitted_marker or scene.get('randomization',{}).get('parked_chairs',False)):
+        delta = face-position
+        bearing = math.atan2(delta[1],delta[0])-pose['yaw']
+        heading_error = abs(math.atan2(math.sin(bearing),math.cos(bearing)))
+        angular_radius = math.asin(min(1.,half_paper/max(np.linalg.norm(delta),.001)))
+        # Allow a 10-degree margin for the 66-degree camera and start pose error.
+        if heading_error > math.radians(43.)+angular_radius:
+            return True
     if grid is None:
         xmin,_,ymin,_ = scene_bounds(scene)
         grid = Grid(scene_grid(scene),.05,(xmin,ymin,0.))
@@ -115,6 +114,30 @@ def target_hidden(scene,pose,target,grid=None):
     endpoint_offset = .04 if fitted_marker else .02
     return all(not grid.line_clear(position,face-normal*endpoint_offset+tangent*offset)
                for offset in (-half_paper,0.,half_paper))
+
+
+def clear_frontal_view(target,grid,labels,component):
+    """Reserve an unoccluded, reachable paper view in scenes with parked chairs."""
+    face = np.array([target['x'],target['y']])
+    normal = np.array([math.cos(target['yaw']),math.sin(target['yaw'])])
+    tangent = np.array([-normal[1],normal[0]])
+    rim = paper_half_width(target)
+    for distance in (.75,1.,1.25):
+        view = face-distance*normal
+        row,col = grid.index(*view)
+        if not grid.inside(row,col) or labels[row,col] != component:
+            return False
+        if not all(grid.line_clear(view,face-.04*normal+side*tangent) for side in (-rim,0.,rim)):
+            return False
+    if target['attached_to'].startswith('wall_'):
+        # Check the strip from the wall to the viewing positions at robot height.
+        # A clear ray through a gap in a chair frame is not sufficient.
+        for forward in np.arange(.105,1.33,.025):
+            for lateral in np.linspace(-.34,.34,29):
+                row,col = grid.index(*(face-forward*normal+lateral*tangent))
+                if not grid.inside(row,col) or grid.cells[row,col] != 0:
+                    return False
+    return True
 
 
 def sample_body_marker_faces(body,target,rng,*,centered=False):
@@ -253,6 +276,13 @@ def randomize_scene(template,seed):
     scene['seed'] = int(seed)
     cfg = scene['randomization']
     randomize_layout(scene,rng)
+    parked = cfg.get('parked_chairs',False)
+    if parked:
+        from osp_project.demo_room import place_wall_chairs
+        scene['furniture']['chairs']['wall_placements'] = place_wall_chairs(scene,rng)
+        scene['description'] = 'Perimeter chair storage with 40 seated people and a clear four-sided aisle'
+        scene['reconstruction_notes'] = ['92 chairs at the walls, 40 occupied. The central tables have no chairs.',
+                                         'The east and west walls have at most one row. The perimeter aisle is open.']
     wall_count = cfg.get('wall_marker_count',0)
     if not 0 <= wall_count < len(scene['targets']):
         raise ValueError('wall_marker_count must retain at least one non-wall target')
@@ -307,6 +337,7 @@ def randomize_scene(template,seed):
         start = spawn-.35*np.array([math.cos(angle),math.sin(angle)])
         start_yaw = math.atan2(-math.sin(angle),-math.cos(angle))
         poses = [dict(x=float(p[0]),y=float(p[1]),yaw=yaw) for p,yaw in ((spawn,angle),(start,start_yaw))]
+        component = labels[row,col]
         targets = []
         target_order = rng.permutation(scene['targets'])
         indices = rng.choice(len(scene['obstacles']),box_end-wall_count,replace=False)
@@ -324,6 +355,8 @@ def randomize_scene(template,seed):
                 if labels[vr,vc] != labels[row,col]:
                     continue
                 if not visibility_grid.line_clear(view,face-inward*.04):
+                    continue
+                if parked and not clear_frontal_view(candidate,visibility_grid,labels,component):
                     continue
                 candidates.append(candidate)
             if not candidates:
@@ -343,6 +376,8 @@ def randomize_scene(template,seed):
         elif use_column:
             candidates = column_marker_candidates(scene,columns,target_order[-1],targets,poses,
                                                   visibility_grid,labels,labels[row,col],rng)
+            if parked:
+                candidates = [t for t in candidates if clear_frontal_view(t,visibility_grid,labels,component)]
             if not candidates:
                 continue
             targets.append(candidates[rng.integers(len(candidates))])
@@ -376,7 +411,8 @@ def randomize_scene(template,seed):
                             and all(visibility_grid.line_clear(view,
                                 face-np.array([math.cos(yaw),math.sin(yaw)])*.04+np.asarray(tangent)*offset)
                                 for offset in (-half_paper,0.,half_paper))
-                            and all(target_hidden(scene,p,candidate,visibility_grid) for p in poses)):
+                            and all(target_hidden(scene,p,candidate,visibility_grid) for p in poses)
+                            and (not parked or clear_frontal_view(candidate,visibility_grid,labels,component))):
                         candidates.append(candidate)
             if not candidates:
                 break

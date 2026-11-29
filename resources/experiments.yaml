@@ -8221,3 +8221,22 @@ trials:
     mission:
       mission_time_source: ros
     navigation: {}
+  environment_1: &studio_environment
+    simulation_config: resources/demo_nochairs_control.yaml
+    mission_config: resources/mission_r32_hardware.yaml
+    seed: 6102
+    wall_marker_count: 1
+    navigation: {}
+  environment_2:
+    <<: *studio_environment
+    simulation_config: resources/demo_chairs.yaml
+  environment_3:
+    <<: *studio_environment
+    simulation_config: resources/demo_chairs.yaml
+    randomization:
+      parked_chairs: true
+      column_marker_probability: 1.0
+  environment_sidewalls:
+    <<: *studio_environment
+    simulation_config: resources/demo_sidewalls_column.yaml
+    seed: 7301
