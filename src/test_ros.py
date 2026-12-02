@@ -97,6 +97,22 @@ def test_rgb_bearings_reject_small_and_unbordered_scene_decodes():
     assert not weak
 
 
+def test_partial_rim_on_small_marker_produces_only_a_tracking_bearing():
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_ARUCO_ORIGINAL)
+    marker = (cv2.aruco.generateImageMarker(dictionary,32,70)
+              if hasattr(cv2.aruco,'generateImageMarker') else cv2.aruco.drawMarker(dictionary,32,70))
+    image = np.full((52,52),245,np.uint8)
+    image[20:32,20:32] = cv2.resize(marker,(12,12),interpolation=cv2.INTER_NEAREST)
+    image[20:32,32:] = 30
+    polygon = np.float32([[[20,20],[31,20],[31,31],[20,31]]])
+    detect=lambda frame:([polygon],np.array([[32]]),[])
+    tracking,weak = [],[]
+    bearings,positions=read_marker_candidates(image,detect,False,weak_candidates=weak,
+                                              tracking_candidates=tracking)
+    assert not bearings and not positions and not weak
+    assert [i for i,_ in tracking]==[32]
+
+
 @pytest.mark.parametrize('rim,masked_sides,strict_ids,weak_ids',[
     (0,0,[],[]), (1,0,[],[15]), (2,0,[],[15]),
     (2,1,[],[15]), (2,2,[],[]), (24,0,[15],[])])
@@ -383,7 +399,7 @@ def test_hardware_launch_applies_tighter_clearance_and_inflation(tmp_path):
     assert (controller['ax_max'],controller['ax_min'],controller['az_max'])==(3.,-3.,4.)
     assert smooth['max_velocity']==[.306,0.,.80]
     assert smooth['max_accel']==[3.,0.,4.] and smooth['max_decel']==[-3.,0.,-4.]
-    assert (behavior['max_rotational_vel'],behavior['rotational_acc_lim'])==(.75,1.)
+    assert (behavior['max_rotational_vel'],behavior['rotational_acc_lim'])==(.70,.9)
 
 
 def test_navigation_map_clears_only_confirmed_free_space():

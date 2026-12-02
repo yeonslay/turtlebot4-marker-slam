@@ -53,6 +53,7 @@ class Mission(Node):
                         camera_observation_range=2.2,
                         record_transit_views=False,rgb_candidate_approach=False,frontier_first=False,
                         grounded_surface_coverage=False,rgb_reacquire_view=False,rgb_keep_view=False,rgb_edge_step=False,
+                        rgb_position_recheck=False,rgb_approach_guard=False,
                         complete_nearby_object=False,simple_exploration=False,corridor_forward=False,
                         grouped_surface_scoring=False,
                         face_revisit_scheduler=False,face_revisit_age=90.,face_revisit_quota=3,
@@ -174,6 +175,14 @@ class Mission(Node):
         self.coverage_frames = []
         self.last_coverage_stamp = -math.inf
         self.rgb_candidates = {}
+        self.rgb_tracking_history = []
+        self.rgb_tracking_refreshes = 0
+        self.rgb_position_history = {}
+        self.rgb_recheck_times = {}
+        self.rgb_position_rechecks = 0
+        self.rgb_recheck = None
+        self.rgb_recheck_scans = set()
+        self.rgb_recheck_seconds = 0.
         self.weak_bearing_history = {}
         self.weak_look_times = {}
         self.weak_look_id,self.weak_registry = None,None
@@ -184,6 +193,7 @@ class Mission(Node):
         self.rgb_steps = 0
         self.rgb_until = 0.
         self.rgb_approaches = 0
+        self.rgb_activation_evidence = None
         self.approach_attempts = {}
         self.deferred_targets = set()
         self.rgb_reacquired = False
@@ -304,18 +314,29 @@ class Mission(Node):
         self.update_observation_limits(data.get('fx'))
         if self.started is None or self.state in ('FINISHING','FINISHED'):
             return
-        # Detect IDs during motion, but fuse metric positions only after settling.
-        if self.stable_since is not None and time.monotonic()-self.stable_since >= .5:
+        now = time.monotonic()
+        # RGB and range still have to agree after the robot settles.
+        if self.stable_since is not None and now-self.stable_since >= .5:
             for detection in data['detections']:
+                if self.rgb_recheck is not None and detection['id'] == self.rgb_recheck[0]:
+                    scan = data.get('range_stamp_ns')
+                    if (data['stamp'] < self.rgb_recheck[2] or age > .5
+                            or now-self.last_odom > .5 or type(scan) is not int
+                            or scan in self.rgb_recheck_scans):
+                        continue
+                    self.rgb_recheck_scans.add(scan)
                 self.registry.add(detection['id'],detection['point'],data['stamp'],data['robot'])
             if data.get('weak_detections') and age <= .5 and time.monotonic()-self.last_odom <= .5:
                 self.measure_weak_recheck(data)
         confirmed = {r['id'] for r in self.registry.records() if r['confirmed']}
-        if self.cfg.get('rgb_candidate_approach',False):
-            now = time.monotonic()
+        rgb_approach = self.cfg.get('rgb_candidate_approach',False)
+        guarded = rgb_approach and self.cfg.get('rgb_approach_guard',False)
+        if (guarded or self.cfg.get('rgb_position_recheck',False)) and age <= .5:
+            self.remember_rgb_positions(data,confirmed)
+        if rgb_approach:
             for bearing in data.get('bearings',[]):
                 marker_id,angle = bearing['id'],bearing['yaw']
-                if marker_id in confirmed or not math.isfinite(angle):
+                if marker_id in confirmed or not math.isfinite(angle) or (guarded and age > .5):
                     continue
                 old = self.rgb_candidates.get(marker_id)
                 if old is not None and data['stamp']<=old.get('stamp',-math.inf):
@@ -323,14 +344,19 @@ class Mission(Node):
                 consistent = (old is not None and 0 < data['stamp']-old['stamp'] <= 3.5
                               and abs(math.atan2(math.sin(angle-old['yaw']),math.cos(angle-old['yaw']))) < .2)
                 hits = old.get('hits',1)+1 if consistent else 1
-                self.rgb_candidates[marker_id] = dict(yaw=angle,time=now,stamp=data['stamp'],hits=hits,
+                candidate = dict(yaw=angle,time=now,stamp=data['stamp'],hits=hits,
                     view=(*data['robot'][:2],data.get('robot_yaw',angle)))
+                self.rgb_candidates[marker_id] = candidate
+                evidence = self.rgb_motion_evidence(bearing,candidate,old) if guarded else None
                 resuming = (getattr(self,'rgb_paused',None)==marker_id and self.rgb_steps<8
                             and self.motion_time()<self.rgb_until and old is not None and old.get('hits',0)>=2)
+                ready = evidence is not None if guarded else resuming or hits>=2
                 if (self.rgb_active is None and self.state in ('NAVIGATE','SCAN','EXPLORE','OBSERVE')
-                        and (resuming or (hits>=2 and now-self.rgb_candidate_cooldown.get(marker_id,-math.inf)>30))):
+                        and ready and (resuming or now-self.rgb_candidate_cooldown.get(marker_id,-math.inf)>30)):
                     self.rgb_active,self.rgb_paused = marker_id,None
+                    self.rgb_tracking_history = []
                     self.rgb_end_reason = None
+                    self.rgb_activation_evidence = evidence
                     if resuming:
                         self.rgb_resumptions += 1
                     else:
@@ -344,6 +370,8 @@ class Mission(Node):
                     else:
                         self.state,self.observe_until = 'OBSERVE',now
                     break
+            if data.get('tracking_bearings') and age <= .5:
+                self.refresh_rgb_tracking(data,now)
         novel = [i for i in data['ids'] if i not in confirmed
                  and (not self.cfg.get('rgb_candidate_approach',False) or self.rgb_candidates.get(i,{}).get('hits',0)>=2) and
                  time.monotonic()-self.candidate_cooldown.get(i,-math.inf) > 15]
@@ -357,7 +385,8 @@ class Mission(Node):
             pose = (*data['robot'][:2],data['robot_yaw'])
             if not self.transit_views or np.linalg.norm(np.asarray(pose[:2])-self.transit_views[-1][:2])>=.4:
                 self.transit_views.append(pose)
-        if novel and self.state in ('NAVIGATE','SCAN') and getattr(self,'rgb_active',None) is None:
+        if (novel and not guarded and self.state in ('NAVIGATE','SCAN')
+                and getattr(self,'rgb_active',None) is None):
             for i in novel:
                 self.candidate_cooldown[i] = time.monotonic()
             self.cancel_next = 'OBSERVE'
@@ -366,6 +395,98 @@ class Mission(Node):
         if (self.cfg.get('rgb_candidate_approach',False) and data.get('weak_bearings') and age <= .5
                 and not any(b['id'] not in confirmed for b in data.get('bearings',[]))):
             self.check_weak_bearings(data,confirmed)
+
+    def rgb_motion_evidence(self,bearing,candidate,previous):
+        """Require sustained RGB or repeatable lidar before interrupting motion."""
+        stamp,angle = candidate['stamp'],candidate['yaw']
+        history = (previous or {}).get('motion_history',[])
+        if history and round(stamp-history[-1][0],6) > .9:
+            history = []
+        history = [(t,y,ratio) for t,y,ratio in history
+                   if 0 < stamp-t <= 3.5 and abs(math.remainder(angle-y,2*math.pi)) < .2]
+        ratio = bearing.get('edge_ratio',0.)
+        history.append((stamp,angle,ratio))
+        candidate['motion_history'] = history
+        positions = self.rgb_position_history.get(bearing['id'],[])
+        if (len(history) >= 2 and positions and positions[-1][0] == stamp
+                and self.rgb_positions_agree(positions)):
+            return 'lidar_positions'
+        usable_views = [t for t,_,shape in history if shape >= .30]
+        if ratio >= .30 and len(usable_views) >= 3 and round(stamp-usable_views[0],6) >= .30:
+            return 'rgb_bearings'
+        return None
+
+    def refresh_rgb_tracking(self,data,now):
+        """Keep a live track briefly when a decoded marker loses one edge."""
+        candidate = self.rgb_candidates.get(self.rgb_active)
+        if candidate is None or now-candidate['time'] >= 6.:
+            return
+        stamp = data['stamp']
+        for bearing in data['tracking_bearings']:
+            if bearing['id'] != self.rgb_active or not math.isfinite(bearing['yaw']):
+                continue
+            angle = bearing['yaw']
+            if (stamp <= candidate['stamp'] or abs(math.remainder(angle-candidate['yaw'],2*math.pi)) > .15
+                    or (self.rgb_tracking_history and stamp <= self.rgb_tracking_history[-1][0])):
+                continue
+            self.rgb_tracking_history = [(t,yaw) for t,yaw in self.rgb_tracking_history
+                                         if 0 < stamp-t <= 1.]
+            self.rgb_tracking_history.append((stamp,angle))
+            if sum(abs(math.remainder(angle-yaw,2*math.pi)) <= .15
+                   for _,yaw in self.rgb_tracking_history) >= 3:
+                candidate['tracking_time'] = now
+                self.rgb_tracking_refreshes += 1
+            break
+
+    def remember_rgb_positions(self,data,confirmed):
+        scan = data.get('range_stamp_ns')
+        if data.get('mode') != 'lidar' or type(scan) is not int:
+            return
+        stamp = data['stamp']
+        for detection in data['detections']:
+            marker = detection['id']
+            if marker in confirmed:
+                continue
+            point = detection['point'][:2]
+            if len(point) != 2 or not all(map(math.isfinite,point)):
+                continue
+            recent = self.rgb_position_history.get(marker,[])
+            if recent and (stamp <= recent[-1][0] or any(s == scan for _,s,_ in recent)):
+                continue
+            self.rgb_position_history[marker] = [(t,s,p) for t,s,p in recent
+                                                  if stamp-t <= 1.]+[(stamp,scan,point)]
+
+    def begin_rgb_recheck(self,marker,now):
+        """Use one short stationary view when an active marker cannot be approached."""
+        if (not self.cfg.get('rgb_position_recheck',False) or self.state != 'OBSERVE' or self.pending
+                or self.goal_handle is not None or now-self.last_odom > .5
+                or now-self.rgb_recheck_times.get(marker,-math.inf) < 30.):
+            return False
+        recent = self.rgb_position_history.get(marker,[])
+        if not self.rgb_positions_agree(recent):
+            return False
+        stamp,_,_ = recent[-1]
+        clock = self.get_clock().now().nanoseconds/1e9
+        if not -self.cfg['max_sensor_future_offset'] <= clock-stamp <= .5:
+            return False
+        self.rgb_recheck_times[marker] = now
+        self.rgb_recheck = marker,now,clock
+        self.rgb_position_rechecks += 1
+        self.rgb_recheck_scans.clear()
+        self.zero_velocity()
+        return True
+
+    def rgb_positions_agree(self,recent):
+        if len(recent) < 2:
+            return False
+        stamp,_,point = recent[-1]
+        return any(.30 <= round(stamp-t,6) <= 1. and math.dist(point,p) <= .20
+                   for t,_,p in recent[:-1])
+
+    def end_rgb_recheck(self,now):
+        if self.rgb_recheck is not None:
+            self.rgb_recheck_seconds += min(3.,now-self.rgb_recheck[1])
+            self.rgb_recheck = None
 
     def check_weak_bearings(self,data,confirmed):
         """Three independent bearings may interrupt exploration for one stationary look."""
@@ -534,7 +655,10 @@ class Mission(Node):
         if pose is None:
             self.end_rgb_approach('pose_unavailable')
             return False
-        if now-candidate['time']>3.0:
+        strong_age = now-candidate['time']
+        tracking_time = candidate.get('tracking_time',candidate['time'])
+        tracked = now-tracking_time <= 3. and strong_age < 6.
+        if strong_age > 3. and not tracked:
             # Return to the actual camera viewpoint once, never to an invented
             # marker position. Revalidate against the latest occupancy map.
             view = candidate.get('view')
@@ -554,7 +678,7 @@ class Mission(Node):
         angle = candidate['yaw']
         error = math.atan2(math.sin(angle-pose[2]),math.cos(angle-pose[2]))
         keep_view = self.cfg.get('rgb_keep_view',False)
-        if keep_view and now-candidate['time']>.75:
+        if (keep_view or 'tracking_time' in candidate) and strong_age > .75:
             # Wait for a new decoded frame before a tracking step. Existing
             # stale/budget checks bound this wait; never chase an old bearing.
             self.observe_until = now+.25
@@ -594,6 +718,8 @@ class Mission(Node):
                 else:
                     self.navigate(goal)
                 return True
+        if self.begin_rgb_recheck(marker_id,now):
+            return True
         self.end_rgb_approach('no_safe_step')
         return False
 
@@ -907,6 +1033,7 @@ class Mission(Node):
             return
         self.state,self.reason = 'FINISHING',reason
         self.ended = time.monotonic()
+        self.end_rgb_recheck(self.ended)
         self.ended_ros = self.get_clock().now().nanoseconds*1e-9
         self.cancel_action()
         self.zero_velocity()
@@ -966,7 +1093,9 @@ class Mission(Node):
                          and self.goal[3]=='rgb_reacquire')
             # Give the bounded recovery action time to finish. No translation
             # toward an old bearing is allowed: OBSERVE must obtain fresh RGB.
-            stale = candidate is not None and now-candidate['time']>3.0 and not recalling
+            stale = (candidate is not None and not recalling and
+                     (now-candidate.get('tracking_time',candidate['time']) > 3.
+                      or now-candidate['time'] >= 6.))
             budget_expired = self.motion_time()>self.rgb_until
             if candidate is None or stale or budget_expired:
                 if not (stale and self.cfg.get('rgb_reacquire_view',False) and not budget_expired):
@@ -1114,6 +1243,12 @@ class Mission(Node):
             self.zero_velocity()
             return
         if self.state == 'OBSERVE':
+            if self.rgb_recheck is not None:
+                marker,started,_ = self.rgb_recheck
+                if now-started < 3. and not any(r['id']==marker and r['confirmed'] for r in records):
+                    self.zero_velocity()
+                    return
+                self.end_rgb_recheck(now)
             if self.observe_from_stamp is not None and self.rgb_active is None:
                 if self.get_clock().now().nanoseconds*1e-9-self.observe_from_stamp < 3.:
                     target = self.weak_observation_target()
@@ -1337,8 +1472,12 @@ class Mission(Node):
                     rgb_approach_steps=getattr(self,'rgb_approaches',0),rgb_candidate=getattr(self,'rgb_active',None),
                     rgb_candidate_activations=getattr(self,'rgb_candidate_activations',0),
                     rgb_resumptions=self.rgb_resumptions,
+                    rgb_activation_evidence=self.rgb_activation_evidence,
                     rgb_reacquisitions=getattr(self,'rgb_reacquisitions',0),
                     rgb_end_reason=getattr(self,'rgb_end_reason',None),
+                    rgb_tracking_refreshes=self.rgb_tracking_refreshes,
+                    rgb_position_rechecks=self.rgb_position_rechecks,
+                    rgb_recheck_seconds=round(self.rgb_recheck_seconds,3),
                     retired_frontiers=getattr(self,'retired_frontiers',0),
                     translation_stalls=getattr(self,'translation_stalls',0),
                     stationary_looks=self.stationary_looks,

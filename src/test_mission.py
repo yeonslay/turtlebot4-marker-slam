@@ -48,6 +48,10 @@ def mission():
     node.get_clock = lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=100_000_000_000))
     node.candidate_cooldown = {}
     node.rgb_candidate_cooldown = {}
+    node.rgb_tracking_history,node.rgb_tracking_refreshes = [],0
+    node.rgb_position_history,node.rgb_recheck_times = {},{}
+    node.rgb_recheck,node.rgb_recheck_scans = None,set()
+    node.rgb_position_rechecks,node.rgb_recheck_seconds = 0,0.
     node.weak_bearing_history,node.weak_look_times = {},{}
     node.weak_look_id,node.weak_registry,node.observe_from_stamp = None,None,None
     node.plan_diagnostic = {}
@@ -747,6 +751,34 @@ def test_first_metric_candidate_shares_the_rgb_retry_cooldown(mission):
     assert node.rgb_active is None  # Retain the bounded RGB retry cooldown.
 
 
+@pytest.mark.parametrize('times,edge_ratio,positions,expected',[
+    ((0.,.125),.85,True,None),
+    ((0.,.125,1.125),.85,True,None),
+    ((0.,.4),.85,True,'lidar_positions'),
+    ((0.,.26,.66),.34,False,'rgb_bearings'),
+    ((0.,.26,.66),.25,False,None),
+])
+def test_rgb_approach_admission_requires_persistent_bearings_or_distinct_lidar(mission,times,edge_ratio,positions,expected):
+    node,clock=mission
+    node.cfg.update(rgb_candidate_approach=True,rgb_approach_guard=True)
+    node.rgb_candidates={}
+    node.rgb_active=None
+    node.goal_handle=SimpleNamespace(cancel_goal_async=lambda:node.events.append('cancel'))
+    node.get_clock=lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=round(clock.now*1e9)))
+    for index,elapsed in enumerate(times):
+        clock.now=100.+elapsed
+        data=dict(frame='map',stamp=clock.now,robot=[0.,0.,0.],robot_yaw=0.,ids=[7],
+                  mode='lidar',range_stamp_ns=100+index,
+                  detections=[dict(id=7,point=[.7,0.])] if positions else [],
+                  bearings=[dict(id=7,yaw=.1,edge_ratio=edge_ratio)])
+        node.on_observations(SimpleNamespace(data=json.dumps(data)))
+    if expected is None:
+        assert node.rgb_active is None and node.state=='NAVIGATE' and not node.events
+    else:
+        assert node.rgb_active==7 and node.state=='CANCELING' and node.events==['cancel']
+        assert node.rgb_activation_evidence==expected
+
+
 def test_confirmed_marker_measurement_does_not_cancel_its_navigation(mission):
     node,_=mission
     node.cfg['rgb_candidate_approach']=True
@@ -944,6 +976,84 @@ def test_edge_tracking_rejects_unknown_space_and_backward_bearing(mission,blocke
     node.navigate=lambda *a,**kw:pytest.fail('unsafe tracking motion')
     assert not node.approach_rgb_candidate(clock.now)
     assert node.rgb_end_reason==('no_safe_step' if blocked else 'bearing_behind_robot')
+
+
+def test_partial_margin_only_extends_an_active_track(mission):
+    node,clock=mission
+    node.cfg.update(rgb_candidate_approach=True,clearance=.3,rgb_keep_view=True,rgb_edge_step=True)
+    node.rgb_active=None
+    node.rgb_candidates={7:dict(yaw=.1,time=96.,stamp=96.)}
+    node.navigate=lambda *a,**kw:pytest.fail('a partial rim cannot start motion')
+    frame=dict(stamp=99.4,tracking_bearings=[dict(id=7,yaw=.11)])
+    for stamp in (99.4,99.6,99.8):
+        node.refresh_rgb_tracking(dict(frame,stamp=stamp),clock.now)
+    assert 'tracking_time' not in node.rgb_candidates[7]
+    node.rgb_active,node.rgb_steps,node.rgb_until=7,1,125.
+    for stamp in (99.4,99.4,99.6):
+        node.refresh_rgb_tracking(dict(frame,stamp=stamp),clock.now)
+    assert 'tracking_time' not in node.rgb_candidates[7]
+    node.refresh_rgb_tracking(dict(frame,stamp=99.8),clock.now)
+    assert node.rgb_candidates[7]['tracking_time']==100.
+    assert node.rgb_candidates[7]['time']==96.
+    assert node.approach_rgb_candidate(clock.now)
+    assert not node.approach_rgb_candidate(102.)
+    assert node.rgb_end_reason=='stale'
+
+
+@pytest.mark.parametrize('gap,same_scan,distance,starts',[
+    (.125,False,.032,False),(.40,True,.024,False),
+    (.40,False,.24,False),(.40,False,.024,True)])
+def test_rgb_navigating_fix_pair_requires_time_scan_and_position_agreement(mission,gap,same_scan,distance,starts):
+    node,clock=mission
+    node.state='OBSERVE'
+    node.cfg.update(rgb_position_recheck=True,clearance=.25,rgb_keep_view=True,rgb_edge_step=True)
+    node.grid=Grid(np.full((80,80),-1,dtype=int),.05,(-2.,-2.,0.))
+    node.rgb_active,node.rgb_steps,node.rgb_until=7,0,125.
+    node.rgb_candidates={7:dict(yaw=.6,time=99.9)}
+    node.observe_until=100.
+    node.navigate=lambda *a,**kw:pytest.fail('the direct RGB route is blocked')
+    for stamp,scan,point in [(99.95-gap,1,[.7,0.]),(99.95,1 if same_scan else 2,[.7+distance,0.])]:
+        node.remember_rgb_positions(dict(stamp=stamp,range_stamp_ns=scan,mode='lidar',
+                                        detections=[dict(id=7,point=point)]),set())
+    assert node.approach_rgb_candidate(clock.now) is starts
+    if starts:
+        assert node.rgb_position_rechecks==1 and node.events==['zero']
+        assert not node.registry.records()
+        clock.now=102.9
+        node.tick()
+        assert node.rgb_recheck is not None and node.events==['zero','zero']
+        clock.now=103.
+        node.tick()
+        assert node.rgb_recheck is None and node.rgb_recheck_seconds==3.
+        assert node.rgb_position_rechecks==1 and node.state=='EXPLORE'
+    else:
+        assert node.rgb_recheck is None and node.rgb_end_reason=='no_safe_step'
+
+
+def test_rgb_recheck_counts_only_fresh_stationary_fixes_from_distinct_scans(mission):
+    node,clock=mission
+    node.state='OBSERVE'
+    node.rgb_recheck=(7,100.,100.)
+    node.rgb_active,node.rgb_steps,node.rgb_until=7,0,125.
+    node.rgb_candidates={}
+    node.observe_until=100.
+    node.stable_since=100.
+    node.registry=TargetRegistry(min_hits=5)
+    node.get_clock=lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=round(clock.now*1e9)))
+    for now,stamp,scan in [(100.4,100.4,1),(100.5,99.99,2),
+                           (100.6,100.6,3),(100.7,100.7,3),
+                           (100.8,100.8,4),(100.9,100.9,5),(101.,101.,6)]:
+        clock.now=node.last_odom=now
+        data=dict(stamp=stamp,range_stamp_ns=scan,frame='map',robot=[0.,0.,0.],
+                  detections=[dict(id=7,point=[.7,0.,0.])],ids=[])
+        node.on_observations(SimpleNamespace(data=json.dumps(data)))
+    assert node.registry.records()[0]['hits']==4 and not node.registry.records()[0]['confirmed']
+    clock.now=node.last_odom=101.1
+    node.on_observations(SimpleNamespace(data=json.dumps(dict(data,stamp=101.1,range_stamp_ns=7))))
+    assert node.registry.records()[0]['confirmed']
+    node.tick()
+    assert node.rgb_recheck is None and node.rgb_recheck_seconds==pytest.approx(1.1)
+
 
 def test_overdue_plan_revalidates_latest_map_before_motion(mission):
     node,_=mission

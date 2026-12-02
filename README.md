@@ -253,7 +253,7 @@ Nav2의 **NavFn**이 알려진 빈 공간에서 전역 경로를 만들고, **MP
 고려해 속도 명령을 계산합니다. 주행 중에는 같은 목표에 대한 경로를 약 1초마다 갱신합니다.
 
 - 실기 설정의 전진 속도 상한은 0.306 m/s이며, 주행 중 회전 상한은 0.80 rad/s, 제자리 `Spin` 상한은
-  0.75 rad/s입니다. 선속도 하한은 0이고, 비용 지도의 팽창 반경은 0.35 m입니다.
+  0.70 rad/s입니다. 선속도 하한은 0이고, 비용 지도의 팽창 반경은 0.35 m입니다.
 - Nav2의 목표 위치 허용 오차는 0.15m입니다. 최종 방향 오차 보상은 목표 0.25m 안에서 켜고, 경로 정렬
   가중치는 TurtleBot4 기본값 14에서 3으로 낮췄습니다. 목표 근처에서 너무 일찍 돌아서거나 굽은 경로
   앞에서 정체되는 경우를 줄이기 위한 설정입니다.
@@ -350,7 +350,7 @@ LiDAR로 부착면까지의 거리를 잴 수 있어야 합니다. 최대 3초�
 | `navigation_tuning.max_linear_speed` / `max_angular_speed` | 0.306 / 0.80 | 최대 선속도(m/s) / 각속도(rad/s) |
 | `navigation_tuning.max_linear_acceleration` / `max_linear_deceleration` | 3.0 / 3.0 | MPPI·속도 스무더의 선가속도 / 감속도 크기(m/s²) |
 | `navigation_tuning.max_angular_acceleration` | 4.0 | MPPI·속도 스무더의 각가속도 크기(rad/s²) |
-| `navigation_tuning.spin_max_angular_speed` / `spin_angular_acceleration` | 0.75 / 1.0 | 제자리 회전 속도(rad/s) / 가속도(rad/s²) |
+| `navigation_tuning.spin_max_angular_speed` / `spin_angular_acceleration` | 0.70 / 0.9 | 제자리 회전 속도(rad/s) / 가속도(rad/s²) |
 | `navigation_tuning.goal_heading_engage_distance` | 0.25 | MPPI가 도착 방향을 맞추기 시작하는 거리(m) |
 | `navigation_tuning.path_align_weight` | 3.0 | MPPI 경로 정렬 가중치 |
 

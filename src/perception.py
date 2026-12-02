@@ -29,8 +29,8 @@ def shortest_edge(polygon):
     return np.min(np.linalg.norm(polygon-np.roll(polygon,1,axis=0),axis=1))
 
 
-def margin_grade(image,polygon,min_edge,*,narrow=False):
-    """Return 4 for a complete rim, 3 for three clear narrow sides, otherwise 0."""
+def margin_grade(image,polygon,min_edge,*,narrow=False,partial=False):
+    """Return 4 for a complete rim or 3 for three clear sides when enabled."""
     polygon = np.asarray(polygon,dtype=np.float32).reshape(4,2)
     if shortest_edge(polygon) < min_edge:
         return 0
@@ -59,7 +59,10 @@ def margin_grade(image,polygon,min_edge,*,narrow=False):
             return 4
         return 3 if sum(fraction >= .9 for fraction in coverage) >= 3 else 0
     strips = [patch[3:6,8:64],patch[66:69,8:64],patch[8:64,3:6],patch[8:64,66:69]]
-    return 4 if all(np.mean(strip > threshold) >= .8 for strip in strips) else 0
+    coverage = [np.mean(strip > threshold) for strip in strips]
+    if min(coverage) >= .8:
+        return 4
+    return 3 if partial and sum(fraction >= .9 for fraction in coverage) >= 3 else 0
 
 
 def has_white_margin(image,polygon,min_edge=MARKER_MIN_EDGE_PX,*,narrow=False):
@@ -101,7 +104,8 @@ def recover_thin_candidates(image,rejected,detect,known_ids):
             yield marker_id,polygon
 
 
-def read_marker_candidates(image, detect, retry_upscaled, *, weak_candidates=None, thin_detect=None):
+def read_marker_candidates(image, detect, retry_upscaled, *, weak_candidates=None, thin_detect=None,
+                           tracking_candidates=None):
     """Read strict bearings and positions; collect thin-margin candidates separately."""
     def decode(frame, scale):
         corners,ids,rejected = detect(frame)
@@ -136,11 +140,15 @@ def read_marker_candidates(image, detect, retry_upscaled, *, weak_candidates=Non
             three_sided.setdefault(marker_id,polygon)
 
     for marker_id,polygon in bearings.items():
-        if has_white_margin(image,polygon,min_edge=8):
+        grade = margin_grade(image,polygon,8,partial=tracking_candidates is not None)
+        if grade == 4:
             strict_bearings.append((marker_id,polygon))
             known_ids.add(marker_id)
-        elif weak_candidates is not None and marker_id not in known_ids:
-            collect_weak(marker_id,polygon)
+        else:
+            if grade == 3 and shortest_edge(polygon) >= 10:
+                tracking_candidates.append((marker_id,polygon))
+            if weak_candidates is not None and marker_id not in known_ids:
+                collect_weak(marker_id,polygon)
     if weak_candidates is not None:
         if thin_detect is not None:
             for marker_id,polygon in recover_thin_candidates(image,rejected,thin_detect,known_ids):
@@ -161,7 +169,7 @@ class Perception(Node):
                         sync_slop=.08, max_sensor_age=.5, max_sensor_future_offset=0.0, max_processing_hz=8.0,
                         min_depth=.25, max_depth=5.0,
                         # Largest printed marker side in metres; 0 disables the check.
-                        max_marker_size=.45)
+                        max_marker_size=.45,track_partial_margin=False)
         for key,value in defaults.items():
             self.declare_parameter(key,value)
         self.cfg = {key:self.get_parameter(key).value for key in defaults}
@@ -250,20 +258,27 @@ class Perception(Node):
         image = self.bridge.imgmsg_to_cv2(rgb,'bgr8')
         detect = (self.detector.detectMarkers if self.detector is not None
                   else lambda frame: cv2.aruco.detectMarkers(frame, self.dictionary))
-        weak_candidates = []
+        weak_candidates,tracking_candidates = [],[]
         rgb_candidates,metric_candidates = read_marker_candidates(
             image,detect,self.cfg.get('retry_upscaled',False),weak_candidates=weak_candidates,
-            thin_detect=self.thin_detector)
+            thin_detect=self.thin_detector,
+            tracking_candidates=tracking_candidates if self.cfg['track_partial_margin'] else None)
         sensor_to_base = self.lookup(self.cfg['base_frame'],rgb.header.frame_id,rgb.header.stamp)
         if sensor_to_base is None:
             return
-        bearings,weak_bearings = [],[]
-        for candidates,output in ((rgb_candidates,bearings),(weak_candidates,weak_bearings)):
+        bearings,weak_bearings,tracking_bearings = [],[],[]
+        for candidates,output in ((rgb_candidates,bearings),(weak_candidates,weak_bearings),
+                                  (tracking_candidates,tracking_bearings)):
             for marker_id,polygon in candidates:
                 ray = self.camera_ray(polygon,k)
                 if ray is not None:
                     ray = rotation(base_to_map[1]) @ rotation(sensor_to_base[1]) @ ray
-                    output.append(dict(id=marker_id,yaw=float(np.arctan2(ray[1],ray[0]))))
+                    bearing = dict(id=marker_id,yaw=float(np.arctan2(ray[1],ray[0])))
+                    if output is bearings:
+                        corners = polygon.reshape(4,2)
+                        edges = np.linalg.norm(corners-np.roll(corners,1,axis=0),axis=1)
+                        bearing['edge_ratio'] = float(edges.min()/edges.max())
+                    output.append(bearing)
         depths, points = None,None
         if self.cfg['localization_mode'] == 'depth':
             if (ranger.width,ranger.height) != (rgb.width,rgb.height):
@@ -331,6 +346,8 @@ class Perception(Node):
                        robot=base_to_map[0],ids=seen,
                        detections=detections,bearings=bearings,weak_bearings=weak_bearings,
                        weak_detections=weak_detections,mode=self.cfg['localization_mode'],
+                       tracking_bearings=[b for b in tracking_bearings if b['id'] not in oversized],
+                       range_stamp_ns=Time.from_msg(ranger.header.stamp).nanoseconds,
                        fx=float(k[0,0]),oversized=sorted(oversized))
         heading = rotation(base_to_map[1])[:,0]
         payload['robot_yaw'] = float(np.arctan2(heading[1],heading[0]))

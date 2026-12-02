@@ -16,6 +16,7 @@ perception:
     localization_mode: lidar
     rgb_rectified: false
     retry_upscaled: true
+    track_partial_margin: true
     depth_topic: /oakd/stereo/image_raw
     depth_alignment_verified: false
     max_processing_hz: 8.0
@@ -79,6 +80,8 @@ mission:
     translation_stall_timeout: 8.0
     confirmed_box_discount: 1.0
     rgb_candidate_approach: true
+    rgb_approach_guard: false
+    rgb_position_recheck: true
     nearby_box_inspection: false
     compact_surface_weight: 1.0
     separate_final_yaw: false
@@ -141,8 +144,8 @@ navigation_tuning:
     max_linear_acceleration: 3.0
     max_linear_deceleration: 3.0
     max_angular_acceleration: 4.0
-    spin_max_angular_speed: 0.75
-    spin_angular_acceleration: 1.0
+    spin_max_angular_speed: 0.70
+    spin_angular_acceleration: 0.9
     # MPPI starts turning to the goal heading this close to the goal (vendor
     # 0.5 m). Keep it below mission.settled_arrival_radius.
     goal_heading_engage_distance: 0.25

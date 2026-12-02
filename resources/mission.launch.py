@@ -106,6 +106,10 @@ def launch_setup(context):
     mission = settings['mission']['ros__parameters']
     if sim.perform(context) == 'true':
         mission.update(SIMULATION_MISSION_OVERRIDES)
+        mission['rgb_position_recheck'] = False
+        mission['rgb_approach_guard'] = False
+        perception = settings.setdefault('perception',{}).setdefault('ros__parameters',{})
+        perception['track_partial_margin'] = False
         config_text = yaml.safe_dump(settings,sort_keys=False)
     tuning = settings.get('navigation_tuning',{}).get('ros__parameters',{})
     live_clearing = tuning.get('live_costmap_clearing', False)
@@ -182,7 +186,7 @@ def launch_setup(context):
                                  launch_arguments={'use_sim_time':sim,'params_file':str(generated_nav)}.items(),
                                  condition=IfCondition(LaunchConfiguration('bringup'))),
         Node(package='osp_project',executable='perception',name='perception',output='screen',
-             parameters=[config,use_sim],additional_env=NUMERIC_ENV),
+             parameters=[str(effective_mission),use_sim],additional_env=NUMERIC_ENV),
         Node(package='osp_project',executable='mission',name='mission',output='screen',
              parameters=[str(effective_mission),use_sim],additional_env=NUMERIC_ENV),
         Node(package='osp_project',executable='recorder',name='recorder',output='screen',
