@@ -1,8 +1,12 @@
-"""Enable the r32 stereo stream after a TurtleBot4 reboot, with the robot stopped."""
+"""Configure OAK-D stereo or the RGB frame rate while the robot is stopped."""
+
+import argparse
+import math
 
 import rclpy
 from rcl_interfaces.srv import GetParameters, SetParametersAtomically
 from rclpy.parameter import Parameter, parameter_value_to_python
+from rclpy.utilities import remove_ros_args
 from std_srvs.srv import Trigger
 
 
@@ -14,7 +18,7 @@ STEREO = {
 }
 
 
-def configure(node):
+def configure(node, *, rgb_fps=None):
     def call(service, service_type, request):
         client = node.create_client(service_type, '/oakd/' + service)
         try:
@@ -48,6 +52,18 @@ def configure(node):
         finally:
             trigger('start_camera')
 
+    if rgb_fps is not None:
+        setting = 'rgb.i_fps'
+        current = get([setting]).get(setting)
+        if current is None:
+            raise RuntimeError(f'OAK-D does not expose {setting}')
+        if current != rgb_fps:
+            apply({setting: rgb_fps})
+            if get([setting]).get(setting) != rgb_fps:
+                raise RuntimeError(f'OAK-D did not retain {setting}={rgb_fps:g}')
+        print(f'OAK-D RGB configured for {rgb_fps:g} FPS.')
+        return
+
     mode = 'camera.i_pipeline_type'
     if get([mode]).get(mode) != 'RGBD':
         apply({mode: 'RGBD'})
@@ -57,10 +73,15 @@ def configure(node):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--rgb-fps', type=float, help='Set only the RGB frame rate instead of enabling stereo')
+    args = parser.parse_args(remove_ros_args()[1:])
+    if args.rgb_fps is not None and (not math.isfinite(args.rgb_fps) or args.rgb_fps <= 0):
+        parser.error('--rgb-fps must be positive and finite')
     rclpy.init()
-    node = rclpy.create_node('r32_enable_oakd_depth')
+    node = rclpy.create_node('r32_configure_oakd')
     try:
-        configure(node)
+        configure(node, rgb_fps=args.rgb_fps)
     finally:
         node.destroy_node()
         rclpy.try_shutdown()

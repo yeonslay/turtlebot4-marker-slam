@@ -4,7 +4,8 @@ trap 'result=$?; if (( result != 0 )); then echo "위 오류를 확인한 뒤 En
 source /opt/ros/jazzy/setup.bash
 export ROS_DOMAIN_ID=2 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 export FASTRTPS_DEFAULT_PROFILES_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/tb4-fastdds-wired.xml"
-connect_script="$(dirname -- "${BASH_SOURCE[0]}")/../script/tb4_connect.sh"
+script_dir="$(dirname -- "${BASH_SOURCE[0]}")/../script"
+connect_script="$script_dir/tb4_connect.sh"
 mission_service=tb4-r32-wired.service
 
 require_idle() {
@@ -40,6 +41,8 @@ case "${1:-prepare}" in
     prepare)
         require_idle
         bash "$connect_script" --sync
+        require_idle
+        python3 "$script_dir/enable_oakd_depth.py" --rgb-fps 15
         require_idle
         systemctl --user restart "$mission_service"
         ;;
