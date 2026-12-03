@@ -8,7 +8,7 @@ import numpy as np
 import rclpy
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped, Twist, TwistStamped
-from irobot_create_msgs.msg import HazardDetection, HazardDetectionVector
+from irobot_create_msgs.msg import AudioNote, AudioNoteVector, HazardDetection, HazardDetectionVector
 from nav2_msgs.action import NavigateToPose, Spin
 from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.action import ActionClient
@@ -40,7 +40,7 @@ class Mission(Node):
         super().__init__('mission')
         defaults = dict(map_frame='map',base_frame='base_link',odom_frame='odom',
                         map_topic='/map',scan_topic='/scan',odom_topic='/odom',
-                        cmd_vel_topic='/cmd_vel',stamped_cmd_vel=True,
+                        cmd_vel_topic='/cmd_vel',stamped_cmd_vel=True,marker_audio_topic='',
                         duration=600.0,time_limit_enabled=True,target_count=3,finish_on_all_approached=True,clearance=.30,
                         mission_time_source='steady',
                         health_grace=0.0,marker_size=0.0,
@@ -123,6 +123,10 @@ class Mission(Node):
         self.status_pub = self.create_publisher(String,'/osp/status',latched)
         velocity_type = TwistStamped if self.cfg['stamped_cmd_vel'] else Twist
         self.stop_pub = self.create_publisher(velocity_type,self.cfg['cmd_vel_topic'],10)
+        self.marker_audio_pub = None
+        self.sounded_markers = set()
+        if self.cfg['marker_audio_topic'] and not self.get_parameter('use_sim_time').value:
+            self.marker_audio_pub = self.create_publisher(AudioNoteVector,self.cfg['marker_audio_topic'],10)
         self.create_subscription(OccupancyGrid,self.cfg['map_topic'],self.on_map,latched)
         self.detour_costmap = None
         self.detour_costmap_time = -math.inf
@@ -329,6 +333,8 @@ class Mission(Node):
             if data.get('weak_detections') and age <= .5 and time.monotonic()-self.last_odom <= .5:
                 self.measure_weak_recheck(data)
         confirmed = {r['id'] for r in self.registry.records() if r['confirmed']}
+        if self.marker_audio_pub is not None:
+            self.announce_markers(confirmed)
         rgb_approach = self.cfg.get('rgb_candidate_approach',False)
         guarded = rgb_approach and self.cfg.get('rgb_approach_guard',False)
         if (guarded or self.cfg.get('rgb_position_recheck',False)) and age <= .5:
@@ -395,6 +401,18 @@ class Mission(Node):
         if (self.cfg.get('rgb_candidate_approach',False) and data.get('weak_bearings') and age <= .5
                 and not any(b['id'] not in confirmed for b in data.get('bearings',[]))):
             self.check_weak_bearings(data,confirmed)
+
+    def announce_markers(self,confirmed):
+        new_ids = confirmed - self.sounded_markers
+        if not new_ids:
+            return
+        notes = [AudioNote(frequency=660), AudioNote(frequency=880)]
+        notes[0].max_runtime.nanosec = 120_000_000
+        notes[1].max_runtime.nanosec = 160_000_000
+        sound = AudioNoteVector(append=True,notes=notes*len(new_ids))
+        sound.header.stamp = self.get_clock().now().to_msg()
+        self.marker_audio_pub.publish(sound)
+        self.sounded_markers.update(new_ids)
 
     def rgb_motion_evidence(self,bearing,candidate,previous):
         """Require sustained RGB or repeatable lidar before interrupting motion."""
@@ -761,20 +779,30 @@ class Mission(Node):
             return 'nav2_actions_not_ready'
         return None
 
+    def start_problem(self):
+        problem = self.health()
+        if problem:
+            return problem
+        pose = self.robot_pose()
+        if pose is None:
+            return 'tf_missing_or_stale'
+        if np.linalg.norm(pose[:2]) > self.cfg['start_origin_tolerance'] or abs(pose[2]) > self.cfg['start_heading_tolerance']:
+            return 'start_pose_not_at_origin'
+        if self.speed > .02 or self.angular_speed > .03:
+            return 'robot_not_stationary'
+        return None
+
     def start(self,request,response):
         if self.state != 'READY':
             response.message = 'Already started. Relaunch for a new independent trial.'
             return response
-        problem = self.health()
+        problem = self.start_problem()
         if problem:
-            response.message = problem
-            return response
-        pose = self.robot_pose()
-        if np.linalg.norm(pose[:2]) > self.cfg['start_origin_tolerance'] or abs(pose[2]) > self.cfg['start_heading_tolerance']:
-            response.message = 'Start pose is not map origin. Restart fresh SLAM at the designated start pose.'
-            return response
-        if self.speed > .02 or self.angular_speed > .03:
-            response.message = 'Robot must be stationary before start.'
+            messages = {
+                'start_pose_not_at_origin': 'Start pose is not map origin. Restart fresh SLAM at the designated start pose.',
+                'robot_not_stationary': 'Robot must be stationary before start.',
+            }
+            response.message = messages.get(problem,problem)
             return response
         self.started = time.monotonic()
         self.started_ros = self.get_clock().now().nanoseconds*1e-9
@@ -1494,7 +1522,7 @@ class Mission(Node):
                     navigation_goals_given_up=getattr(self,'navigation_goals_given_up',0),
                     navigation_retry_reason=self.navigation_retry_reason,
                     last_navigation_result=self.last_navigation_result,
-                    readiness=self.health() if self.state == 'READY' else None,
+                    readiness=self.start_problem() if self.state == 'READY' else None,
                     stop_confirmed=self.state == 'FINISHED')
         self.status_pub.publish(String(data=json.dumps(data,allow_nan=False)))
 

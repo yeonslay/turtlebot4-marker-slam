@@ -44,6 +44,7 @@ def mission():
     node.look_anchor = None
     node.stationary_looks = 0
     node.registry = TargetRegistry(min_hits=3)
+    node.marker_audio_pub = None
     node.stable_since = None
     node.get_clock = lambda:SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=100_000_000_000))
     node.candidate_cooldown = {}
@@ -238,12 +239,19 @@ def test_start_rejects_missing_sensors_and_off_origin(mission):
     node,_ = mission
     node.state = 'READY'
     node.health = lambda:'camera_localization_missing_or_stale'
+    assert node.start_problem() == 'camera_localization_missing_or_stale'
     response = node.start(None,SimpleNamespace(success=False,message=''))
     assert not response.success
     node.health = lambda:None
     node.robot_pose = lambda:np.array([2.,0.,0.])
+    assert node.start_problem() == 'start_pose_not_at_origin'
     response = node.start(None,SimpleNamespace(success=False,message=''))
     assert not response.success and 'origin' in response.message
+    node.robot_pose = lambda:np.zeros(3)
+    node.speed = .04
+    assert node.start_problem() == 'robot_not_stationary'
+    node.speed = 0.
+    assert node.start_problem() is None
 
 
 def test_failed_navigation_blacklists_goal(mission):

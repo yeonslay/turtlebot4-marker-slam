@@ -15,6 +15,12 @@ let lastState;
 let controlToken = "";
 let pendingControl;
 let polling = false;
+const controlProgress = {
+  connect: "유선 복구 중 · 노트북 터미널 확인",
+  prepare: "주행 준비 중 · 노트북 터미널 확인",
+  start: "시작 요청 중",
+  stop: "정지 요청 중"
+};
 
 function seconds(value) {
   return value == null ? "수신 전" : `${Math.max(0, value).toFixed(1)}초 전`;
@@ -63,36 +69,27 @@ function image(id, empty, ready, url, time) {
   }
 }
 
-function renderControl(control, status, statusStale) {
+function renderControl(control) {
   const enabled = Boolean(control.enabled);
   byId("robot-controls").hidden = !enabled;
   controlToken = enabled ? control.token || "" : "";
   if (!enabled) return;
   const busy = pendingControl || control.busy;
-  byId("robot-start").disabled = !controlToken || Boolean(busy) || statusStale
-    || status.state !== "READY" || Boolean(status.readiness);
-  byId("robot-stop").disabled = !controlToken || Boolean(busy) || !status.state || status.state === "FINISHED";
-  const prepare = byId("robot-prepare");
-  prepare.hidden = !control.prepare_enabled;
-  prepare.disabled = !controlToken || Boolean(busy) || statusStale || !["READY", "FINISHED"].includes(status.state);
-  const detail = byId("control-detail");
-  if (busy) {
-    detail.textContent = busy === "prepare" ? "준비 중 · 노트북 터미널 확인" : busy === "start" ? "시작 요청 중" : "정지 요청 중";
-  } else if (status.state === "READY" && !status.readiness) {
-    detail.textContent = "시작 가능";
-  } else if (control.last) {
-    detail.textContent = control.last.message;
-  } else {
-    detail.textContent = status.state === "READY" && !status.readiness ? "시작 가능" : "제어 대기";
+  const { action, guide } = control.next_step || {};
+  for (const name of Object.keys(controlProgress)) {
+    const button = byId(`robot-${name}`);
+    button.hidden = Boolean(busy) || name !== action;
+    button.disabled = button.hidden || !controlToken;
   }
+  const last = control.last;
+  const failure = last && !last.success && last.action === action && last.message;
+  byId("control-detail").textContent = controlProgress[busy] || [failure, guide].filter(Boolean).join(" ") || "제어 대기";
 }
 
 async function controlCommand(action) {
   if (!controlToken || pendingControl) return;
   pendingControl = action;
-  byId("robot-start").disabled = true;
-  byId("robot-stop").disabled = true;
-  byId("control-detail").textContent = action === "prepare" ? "준비 중 · 노트북 터미널 확인" : action === "start" ? "시작 요청 중" : "정지 요청 중";
+  renderControl(lastState.control);
   try {
     const response = await fetch(`/api/control/${action}`, {
       method: "POST",
@@ -233,7 +230,7 @@ function render(data) {
     battery.age_s == null ? null : `${number(battery.age_s, 1)}초 전`,
     !battery.stale && battery.current != null ? `${number(battery.current, 2)}A` : null
   ].filter(Boolean).join(" · ");
-  renderControl(control, status, statusStale);
+  renderControl(control);
   renderMarkers(data.markers || {}, data.latest_confirmation, data.server_time);
   renderMap(data);
   ageLabel("camera-age", ages.camera, sim ? 15 : 5);
@@ -244,7 +241,7 @@ function render(data) {
   byId("source").textContent = `실행 ${status.run_id || "—"}`;
   byId("domain").textContent = `ROS_DOMAIN_ID ${data.ros_domain_id} · ${data.namespace || "기본 네임스페이스"}`;
   const warnings = [];
-  if (!live) warnings.push("ROS 데이터를 기다리는 중입니다. ROS 도메인과 미션 실행 상태를 확인하세요.");
+  if (!live && !control.prepare_enabled) warnings.push("ROS 데이터를 기다리는 중입니다. ROS 도메인과 미션 실행 상태를 확인하세요.");
   if (status.health_problem) warnings.push(mission.detail || `센서 일시정지 · ${status.health_problem}`);
   if (statusStale && live) warnings.push("미션 상태가 갱신되지 않고 있습니다.");
   if (collision?.action === "STOP") warnings.push("Nav2 충돌 감시가 정지 상태입니다.");
@@ -261,7 +258,13 @@ async function poll() {
     lastState = await response.json();
     render(lastState);
   } catch (error) {
-    byId("robot-start").disabled = true;
+    controlToken = "";
+    for (const action of Object.keys(controlProgress)) {
+      const button = byId(`robot-${action}`);
+      button.hidden = true;
+      button.disabled = true;
+    }
+    byId("control-detail").textContent = "대시보드 연결을 기다리고 있어요.";
     byId("battery-detail").textContent = "보드 연결 끊김 · 마지막 값";
     byId("battery-level").className = "warn";
     byId("connection").textContent = "보드 연결 끊김";
@@ -287,6 +290,7 @@ document.addEventListener("fullscreenchange", () => {
   byId("map-fullscreen").textContent = document.fullscreenElement ? "전체 화면 닫기" : "전체 화면";
 });
 byId("robot-prepare").addEventListener("click", () => controlCommand("prepare"));
+byId("robot-connect").addEventListener("click", () => controlCommand("connect"));
 byId("robot-start").addEventListener("click", () => controlCommand("start"));
 byId("robot-stop").addEventListener("click", () => controlCommand("stop"));
 poll();

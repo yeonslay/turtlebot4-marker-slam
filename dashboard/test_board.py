@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 import numpy as np
 import pytest
 
-from board_core import (goal_summary, map_cell, marker_summary, mission_display, scan_summary,
+from board_core import (goal_summary, map_cell, marker_summary, mission_control_step, mission_display, scan_summary,
                         status_digest, topic, transform_point, valid_request)
 from board_render import (BLUE, COST_HIGH, COST_INSCRIBED, COST_LETHAL, COST_LOW, FREE, MARKER, ROBOT,
                           render_map, render_scan)
@@ -39,6 +39,35 @@ def test_readiness_and_sensor_pause_are_spelled_out():
     assert mission_display({'state': 'READY', 'readiness': None})['detail'] == '시작 가능'
     paused = mission_display({'state': 'EXPLORE', 'health_problem': 'nav2_costmap_missing_or_stale'})
     assert paused['kind'] == 'warn' and 'nav2_costmap' in paused['detail']
+
+
+@pytest.mark.parametrize('status,ages,docked,wired,service,last,action', [
+    ({}, {}, None, False, 'inactive', None, 'connect'),
+    ({}, {}, None, True, 'inactive', None, 'connect'),
+    ({}, {'scan': .1}, None, True, 'inactive', None, 'prepare'),
+    ({}, {}, None, True, 'inactive', {'action': 'connect', 'time': 99, 'success': True}, 'prepare'),
+    ({}, {}, True, True, 'inactive', None, None),
+    ({}, {}, False, True, 'activating', None, None),
+    ({}, {}, False, True, 'active', {'action': 'prepare', 'time': 99, 'success': True}, None),
+    ({}, {}, False, True, 'active', None, 'connect'),
+    ({'state': 'READY'}, {'mission_status': 0.2}, False, True, None, None, 'start'),
+    ({'state': 'READY', 'readiness': 'map_missing_or_stale'}, {'mission_status': 0.2}, False, True, None,
+     {'action': 'prepare', 'time': 85, 'success': True}, None),
+    ({'state': 'READY', 'readiness': 'camera_localization_missing_or_stale'},
+     {'mission_status': 0.2}, False, True, None, None, 'connect'),
+    ({'state': 'READY', 'readiness': 'start_pose_not_at_origin'}, {'mission_status': 0.2}, False, True, None, None, 'prepare'),
+    ({'state': 'READY', 'readiness': 'robot_not_stationary'}, {'mission_status': 0.2}, False, True, None, None, None),
+    ({'state': 'NAVIGATE'}, {'mission_status': 0.2}, False, True, None, None, 'stop'),
+    ({'state': 'NAVIGATE'}, {'mission_status': 30}, False, False, 'active', None, 'stop'),
+    ({'state': 'NAVIGATE'}, {'mission_status': 30}, False, False, 'failed', None, 'connect'),
+    ({'state': 'FINISHING'}, {'mission_status': 0.2}, False, True, None, None, None),
+    ({'state': 'FINISHING'}, {'mission_status': 0.2}, False, False, None, None, 'connect'),
+    ({'state': 'FINISHED'}, {'mission_status': 0.2, 'scan': 0.2}, False, True, None, None, 'prepare'),
+])
+def test_board_offers_one_step_for_the_current_robot_state(status, ages, docked, wired, service, last, action):
+    data = dict(status=status, ages_s=ages, battery={'docked': docked}, mode='hardware', server_time=100)
+    offered, guide = mission_control_step(data, wired=wired, service_state=service, last=last)
+    assert offered == action and guide
 
 
 def test_marker_summary_needs_confirmation_before_approach():
@@ -160,11 +189,12 @@ def test_get_and_cross_origin_requests_never_command(board):
     control.request.assert_not_called()
 
 
-def test_authorized_post_dispatches_exactly_one_action(board):
+@pytest.mark.parametrize('action', ['stop', 'connect', 'prepare'])
+def test_authorized_post_dispatches_exactly_one_action(board, action):
     url, control = board
-    with urlopen(post(url, '/api/control/stop')) as result:
+    with urlopen(post(url, f'/api/control/{action}')) as result:
         assert result.status == 202
-    control.request.assert_called_once_with('stop')
+    control.request.assert_called_once_with(action)
 
 
 def test_wrong_body_and_unknown_action_never_dispatch(board):
@@ -260,7 +290,7 @@ def test_scan_view_draws_near_returns_only():
     assert image.shape == (640, 640, 3)
 
 
-def test_prepare_runs_local_terminal_only_while_idle(monkeypatch):
+def test_prepare_runs_local_terminal_when_idle_or_before_ros_start(monkeypatch):
     import time
     control, client = fake_control()
     control.prepare_script = 'prepare_wired.sh'
@@ -273,7 +303,21 @@ def test_prepare_runs_local_terminal_only_while_idle(monkeypatch):
     terminal.assert_not_called()
     control.node.status['state'] = 'READY'
     assert control.request('prepare')['last']['success']
-    terminal.assert_called_once()
+    assert terminal.call_args.args[0][-2:] == ['prepare_wired.sh', 'prepare']
+    control.node.status.clear()
+    control.node.timestamps.clear()
+    assert control.request('prepare')['last']['success']
+    assert terminal.call_count == 2
+    client.call_async.assert_not_called()
+
+
+def test_reconnect_uses_its_own_terminal_action_without_starting_a_mission(monkeypatch):
+    control, client = fake_control()
+    control.prepare_script = 'prepare_wired.sh'
+    terminal = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr('robot_board.subprocess.run', terminal)
+    assert control.request('connect')['last']['success']
+    assert terminal.call_args.args[0][-2:] == ['prepare_wired.sh', 'connect']
     client.call_async.assert_not_called()
 
 

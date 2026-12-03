@@ -18,7 +18,8 @@ import threading
 import time
 
 from board_core import (COLLISION_ACTIONS, goal_summary, map_cell, marker_summary, mission_display,
-                        battery_summary, scan_summary, status_digest, topic, transform_point, valid_request)
+                        battery_summary, mission_control_step, scan_summary, status_digest, topic,
+                        transform_point, valid_request)
 
 HERE = Path(__file__).resolve().parent
 STATIC = {'/': ('index.html', 'text/html; charset=utf-8'), '/index.html': ('index.html', 'text/html; charset=utf-8'),
@@ -29,6 +30,11 @@ IMAGES = {'/api/map.png': ('map_png', 'image/png'), '/api/camera.jpg': ('camera_
           '/api/scan.png': ('scan_png', 'image/png')}
 MAP_TOPICS = {'map': 'map', 'global_costmap': 'global_costmap/costmap',
               'local_costmap': 'local_costmap/costmap'}
+WIRED_ACTIONS = {
+    'connect': ('유선 복구', '유선 연결 및 센서 수신 확인 완료'),
+    'prepare': ('주행 준비', '동기화 완료 · 새 SLAM과 주행 서비스 준비 중'),
+}
+CONTROL_PATHS = {f'/api/control/{name}' for name in ('start', 'stop', *WIRED_ACTIONS)}
 PLANNING_FIELDS = ('frontier_candidates', 'surface_candidates', 'feasible_candidates',
                    'nav2_filtered_goal_cells', 'out_of_time_candidates', 'expected_new_surface_samples',
                    'rejection_reason')
@@ -38,7 +44,27 @@ def yaw_of(q):
     return math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
 
 
-def make_handler(monitor, control=None):
+def wired_route_ready():
+    try:
+        result = subprocess.run(['ip', '-j', '-4', 'route', 'get', '192.168.185.3'],
+                                capture_output=True, text=True, timeout=.5, check=True)
+        route = json.loads(result.stdout)[0]
+        return (route.get('prefsrc') == '192.168.185.5'
+                and (Path('/sys/class/net')/route['dev']/'carrier').read_text().strip() == '1')
+    except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError):
+        return False
+
+
+def mission_service_state():
+    try:
+        result = subprocess.run(['systemctl', '--user', 'show', 'tb4-r32-wired.service', '-p', 'ActiveState', '--value'],
+                                capture_output=True, text=True, timeout=.5, check=True)
+        return result.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def make_handler(monitor, control=None, refresh_connection=None):
     class Handler(BaseHTTPRequestHandler):
         def send_bytes(self, status, content, mime):
             self.send_response(status)
@@ -52,7 +78,7 @@ def make_handler(monitor, control=None):
             self.send_bytes(status, json.dumps(value).encode(), 'application/json; charset=utf-8')
 
         def do_POST(self):
-            if self.path not in ('/api/control/start', '/api/control/stop', '/api/control/prepare'):
+            if self.path not in CONTROL_PATHS:
                 self.send_json(404, {'error': 'Unknown control action'})
                 return
             if control is None or not valid_request(self.headers, control.token):
@@ -62,9 +88,16 @@ def make_handler(monitor, control=None):
                 self.send_json(400, {'error': 'Expected an empty JSON object'})
                 return
             try:
-                self.send_json(202, control.request(self.path.rsplit('/', 1)[-1]))
+                action = self.path.rsplit('/', 1)[-1]
+                result = control.request(action)
             except RuntimeError as exc:
                 self.send_json(409, {'error': str(exc)})
+                return
+            try:
+                self.send_json(202, result)
+            finally:
+                if refresh_connection and action in WIRED_ACTIONS and result['last']['success']:
+                    refresh_connection(result['last'])
 
         def do_GET(self):
             path = self.path.split('?', 1)[0]
@@ -107,33 +140,36 @@ class BoardControl:
         self.last = None
 
     def request(self, action):
-        if action not in self.clients and not (action == 'prepare' and self.prepare_script):
+        if action not in self.clients and not (action in WIRED_ACTIONS and self.prepare_script):
             raise RuntimeError('Unknown control action')
         with self.lock:
             if self.busy:
                 raise RuntimeError('이전 요청을 처리하는 중입니다.')
             self.busy = action
         try:
-            if action == 'prepare':
-                with self.node.lock:
-                    state = self.node.status.get('state')
-                    age = time.time() - self.node.timestamps.get('mission_status', 0)
-                if state not in ('READY', 'FINISHED') or not 0 <= age <= 5:
-                    raise RuntimeError('미션 대기 또는 종료 상태를 확인한 뒤 준비할 수 있습니다.')
+            if action in WIRED_ACTIONS:
+                if action == 'prepare':
+                    with self.node.lock:
+                        state = self.node.status.get('state')
+                        age = time.time() - self.node.timestamps.get('mission_status', 0)
+                    if state and state not in ('READY', 'FINISHED') and 0 <= age <= 5:
+                        raise RuntimeError('미션 종료와 정지 확인 뒤에 준비할 수 있습니다.')
+                label, success_message = WIRED_ACTIONS[action]
                 try:
-                    result = subprocess.run(['gnome-terminal', '--wait', '--title=TurtleBot4 주행 준비',
-                                             '--', 'bash', self.prepare_script])
+                    result = subprocess.run(['gnome-terminal', '--wait', f'--title=TurtleBot4 {label}',
+                                             '--', 'bash', self.prepare_script, action])
                 except OSError as exc:
-                    raise RuntimeError(f'준비 터미널을 열 수 없습니다: {exc}') from exc
+                    raise RuntimeError(f'{label} 터미널을 열 수 없습니다. {exc}') from exc
                 self.last = dict(action=action, success=result.returncode == 0, time=time.time(),
-                                 message='동기화 완료 · 미션 서비스 재시작됨' if result.returncode == 0
-                                 else '준비 실패 · 터미널의 오류를 확인하세요.')
+                                 message=success_message if result.returncode == 0
+                                 else f'{label} 실패 · 터미널의 오류를 확인하세요.')
             else:
                 self.call_service(action)
         finally:
             with self.lock:
                 self.busy = None
-        return self.snapshot()
+                result = self.snapshot()
+        return result
 
     def call_service(self, action):
         client = self.clients[action]
@@ -183,7 +219,7 @@ def poll_robot_battery(monitor, host, stopped):
         stopped.wait(2.)
 
 
-def run(args):
+def run(args, last_control=None):
     import cv2
     import numpy as np
     import rclpy
@@ -437,8 +473,15 @@ def run(args):
                 'markers': {k: v for k, v in marker_summary(status).items() if k != 'points'},
                 'goal': goal_summary(status, pose), 'scan': scan,
                 'planning': {key: planning[key] for key in PLANNING_FIELDS if key in planning},
-                'ages_s': {name: round(now-stamp, 1) for name, stamp in ages.items()},
-                'control': control.snapshot() if control else {'enabled': False}})
+                'ages_s': {name: round(now-stamp, 1) for name, stamp in ages.items()}})
+            snapshot['control'] = control.snapshot() if control else {'enabled': False}
+            if control:
+                wired = wired_route_ready() if control.prepare_script else None
+                age = snapshot['ages_s'].get('mission_status', math.inf)
+                service = mission_service_state() if control.prepare_script and not 0 <= age <= 3 else None
+                action, guide = mission_control_step(snapshot, wired=wired, service_state=service,
+                                                     last=snapshot['control']['last'])
+                snapshot['control']['next_step'] = {'action': action, 'guide': guide}
             return snapshot
 
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
@@ -447,9 +490,20 @@ def run(args):
     if args.battery_ssh:
         threading.Thread(target=poll_robot_battery, args=(monitor,args.battery_ssh,battery_stopped), daemon=True).start()
     control = BoardControl(monitor, args.namespace, args.prepare_script) if args.enable_control else None
+    if control:
+        control.last = last_control
     worker = threading.Thread(target=rclpy.spin, args=(monitor,), daemon=True)
     worker.start()
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(monitor, control))
+
+    next_control = None
+
+    def refresh_connection(last):
+        nonlocal next_control
+        # Fast DDS chooses the wired interface when the participant starts.
+        next_control = last
+        server.shutdown()
+
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(monitor, control, refresh_connection))
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
     print(f'{"Simulation" if args.sim else "Robot"} board: http://{args.host}:{args.port}  '
           f'ROS_DOMAIN_ID={os.environ.get("ROS_DOMAIN_ID", "0")}  control={"on" if control else "off"}', flush=True)
@@ -463,6 +517,7 @@ def run(args):
         rclpy.try_shutdown()
         worker.join(timeout=2)
         monitor.destroy_node()
+    return next_control
 
 
 def main():
@@ -492,7 +547,9 @@ def main():
         os.environ['ROS_DOMAIN_ID'] = str(args.domain)
     if not 1024 <= args.port <= 65535:
         parser.error('Port must be 1024..65535')
-    run(args)
+    last_control = run(args)
+    while last_control is not None:
+        last_control = run(args, last_control)
 
 
 if __name__ == '__main__':

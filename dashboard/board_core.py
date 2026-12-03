@@ -18,10 +18,14 @@ REASON_LABELS = {
     'nav2_start_occupied': '로봇 현재 위치가 장애물 안전 영역 안에 있음',
     'nav2_start_unknown': '로봇 현재 위치의 비용 지도 미확인',
     'nav2_start_outside_map': '로봇 현재 위치가 비용 지도 밖임',
+    'start_pose_not_at_origin': '출발 위치 기준으로 지도 초기화 필요',
+    'robot_not_stationary': '로봇 정지 대기',
     'bumper_contact': '범퍼 접촉', 'cliff_detected': '낭떠러지 감지', 'wheel_stall': '바퀴 걸림',
     'wheel_drop': '바퀴 들림', 'action_acceptance_timeout': 'Nav2가 목표를 받지 않음',
     'action_cancel_timeout': 'Nav2 목표 취소가 끝나지 않음'}
 HAZARDS = {'bumper_contact', 'cliff_detected', 'wheel_stall', 'wheel_drop'}
+SENSOR_READINESS = {'scan_missing_or_stale', 'odom_missing_or_stale', 'camera_localization_missing_or_stale',
+                    'depth_obstacles_missing_or_stale'}
 GOAL_LABELS = {
     'frontier': '미지 영역 경계', 'inspect': '면 관측 위치', 'approach': '마커 접근',
     'look': '제자리 관측', 'detour': '짧은 우회', 'rgb_approach': '마커 방향으로 접근',
@@ -70,6 +74,51 @@ def mission_display(status):
     return {'label': STATE_LABELS.get(state, state),
             'detail': '센서 대기: ' + problem_label(problem) if problem else '',
             'kind': 'warn' if problem else ''}
+
+
+def mission_control_step(data, *, wired=None, service_state=None, last=None):
+    """Return the one action to show and the instruction for the current state."""
+    status, ages = data['status'], data['ages_s']
+    state, readiness = status.get('state'), status.get('readiness')
+    limit = 10 if data['mode'] == 'simulation' else 3
+    status_age = ages.get('mission_status', math.inf)
+    fresh = 0 <= status_age <= limit
+
+    if state and state not in ('READY', 'FINISHED') and (fresh or service_state not in ('inactive', 'failed')):
+        if state == 'FINISHING' and fresh:
+            if wired is False:
+                return 'connect', '정지를 확인하려면 LAN 케이블을 다시 연결해 주세요.'
+            return None, '로봇이 완전히 멈췄는지 확인하고 있어요.'
+        if wired is False:
+            return 'stop', 'LAN 케이블을 다시 연결한 뒤 종료를 눌러 주세요.'
+        return 'stop', ('상태 수신이 끊겼어요. 주행을 끝내려면 종료를 눌러 주세요.' if not fresh
+                        else '미션 진행 중이에요.')
+
+    if wired is False:
+        return 'connect', 'LAN 케이블을 연결한 뒤 눌러 주세요.'
+    if wired and data['battery'].get('docked') is True:
+        return None, '로봇을 독에서 내려 출발 위치에 놓아 주세요.'
+    if fresh and state == 'READY' and not readiness:
+        return 'start', '주행 준비가 끝났어요.'
+    if wired is None:
+        return None, '미션 상태를 기다리고 있어요.'
+
+    last = last or {}
+    since_action = data['server_time'] - last.get('time', -math.inf)
+    recent = last.get('action') if last.get('success') and 0 <= since_action < 20 else None
+    if service_state in ('activating', 'deactivating', 'reloading') or recent == 'prepare':
+        return None, '지도와 센서가 준비될 때까지 기다려 주세요.'
+    if fresh and state == 'READY':
+        if readiness in HAZARDS or readiness == 'robot_not_stationary':
+            return None, problem_label(readiness)
+        if readiness in SENSOR_READINESS:
+            return 'connect', f'{problem_label(readiness)} · 유선 연결과 센서를 확인해 주세요.'
+        return 'prepare', f'{problem_label(readiness)} · 출발 위치에서 준비해 주세요.'
+    if not fresh and service_state == 'active':
+        return 'connect', '미션 상태를 받지 못했어요. 연결을 확인해 주세요.'
+    if 0 <= ages.get('scan', math.inf) <= 5 or recent == 'connect':
+        return 'prepare', '로봇을 출발 위치에 놓은 뒤 눌러 주세요.'
+    return 'connect', '센서가 들어오는지 먼저 확인해 주세요.'
 
 
 def marker_summary(status):

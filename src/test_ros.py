@@ -12,7 +12,7 @@ import pytest
 rclpy = pytest.importorskip('rclpy')
 from cv_bridge import CvBridge
 from geometry_msgs.msg import TransformStamped
-from irobot_create_msgs.msg import HazardDetection, HazardDetectionVector
+from irobot_create_msgs.msg import AudioNoteVector, HazardDetection, HazardDetectionVector
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
@@ -174,6 +174,62 @@ def test_real_mission_and_origin_nodes_initialize_without_ros_name_collisions():
     origin.destroy_node()
     node.destroy_node()
     rclpy.shutdown()
+
+
+def test_robot_speaker_announces_each_confirmed_marker_once():
+    rclpy.init(args=['--ros-args','-p','marker_audio_topic:=/cmd_audio'])
+    mission = Mission()
+    listener = Node('test_marker_audio')
+    executor = SingleThreadedExecutor()
+    executor.add_node(listener)
+    sounds = []
+    listener.create_subscription(AudioNoteVector,'/cmd_audio',sounds.append,10)
+    stamp = mission.get_clock().now().nanoseconds/1e9 - 1.
+
+    def observe(marker_id, detections):
+        nonlocal stamp
+        stamp += .03
+        payload = dict(frame='map',stamp=stamp,robot=[0.,0.,0.],ids=[],
+                       bearings=[dict(id=marker_id,yaw=0.)],detections=detections)
+        mission.on_observations(String(data=json.dumps(payload)))
+
+    def wait_for_sound(count):
+        deadline = time.monotonic()+1.
+        while len(sounds) < count and time.monotonic() < deadline:
+            executor.spin_once(timeout_sec=.02)
+        assert len(sounds) == count
+
+    try:
+        deadline = time.monotonic()+3.
+        while not mission.marker_audio_pub.get_subscription_count() and time.monotonic() < deadline:
+            executor.spin_once(timeout_sec=.02)
+        assert mission.marker_audio_pub.get_subscription_count() == 1
+        mission.state,mission.started = 'OBSERVE',time.monotonic()
+        mission.stable_since = mission.started-1.
+        observe(7,[])
+        for _ in range(mission.registry.min_hits-1):
+            observe(7,[dict(id=7,point=[.6,0.,0.])])
+        executor.spin_once(timeout_sec=.10)
+        assert not sounds
+
+        observe(7,[dict(id=7,point=[.6,0.,0.])])
+        wait_for_sound(1)
+        observe(7,[dict(id=7,point=[.6,0.,0.])])
+        for _ in range(mission.registry.min_hits):
+            observe(15,[dict(id=15,point=[1.4,0.,0.])])
+        wait_for_sound(2)
+        executor.spin_once(timeout_sec=.10)
+        assert len(sounds) == 2
+        for sound in sounds:
+            assert sound.append
+            assert [note.frequency for note in sound.notes] == [660,880]
+            assert [note.max_runtime.nanosec for note in sound.notes] == [120_000_000,160_000_000]
+    finally:
+        executor.shutdown()
+        listener.destroy_node()
+        mission.planner.shutdown(wait=False)
+        mission.destroy_node()
+        rclpy.shutdown()
 
 
 def test_start_anchor_removes_existing_odometry_offset():

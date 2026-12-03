@@ -19,7 +19,7 @@ perception:
     track_partial_margin: true
     depth_topic: /oakd/stereo/image_raw
     depth_alignment_verified: false
-    max_processing_hz: 8.0
+    max_processing_hz: 15.0
     sync_slop: 0.08
     max_sensor_age: 0.5
     max_sensor_future_offset: 0.1
@@ -36,6 +36,7 @@ mission:
     scan_topic: /scan
     odom_topic: /odom
     cmd_vel_topic: /cmd_vel
+    marker_audio_topic: /cmd_audio
     stamped_cmd_vel: true
     duration: 600.0
     # Measure the 600-second limit in elapsed wall time on the robot.
