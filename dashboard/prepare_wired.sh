@@ -42,7 +42,7 @@ case "${1:-prepare}" in
         require_idle
         bash "$connect_script" --sync
         require_idle
-        python3 "$script_dir/enable_oakd_depth.py" --rgb-fps 15
+        python3 "$script_dir/enable_oakd_depth.py" --rgb-fps 15 --rgb-preview-size 400
         require_idle
         systemctl --user restart "$mission_service"
         ;;

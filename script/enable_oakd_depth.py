@@ -1,4 +1,4 @@
-"""Configure OAK-D stereo or the RGB frame rate while the robot is stopped."""
+"""Configure OAK-D stereo or the RGB preview while the robot is stopped."""
 
 import argparse
 import math
@@ -18,7 +18,7 @@ STEREO = {
 }
 
 
-def configure(node, *, rgb_fps=None):
+def configure(node, *, rgb_fps=None, rgb_preview_size=None):
     def call(service, service_type, request):
         client = node.create_client(service_type, '/oakd/' + service)
         try:
@@ -52,16 +52,23 @@ def configure(node, *, rgb_fps=None):
         finally:
             trigger('start_camera')
 
+    rgb_settings = {}
     if rgb_fps is not None:
-        setting = 'rgb.i_fps'
-        current = get([setting]).get(setting)
-        if current is None:
-            raise RuntimeError(f'OAK-D does not expose {setting}')
-        if current != rgb_fps:
-            apply({setting: rgb_fps})
-            if get([setting]).get(setting) != rgb_fps:
-                raise RuntimeError(f'OAK-D did not retain {setting}={rgb_fps:g}')
-        print(f'OAK-D RGB configured for {rgb_fps:g} FPS.')
+        rgb_settings['rgb.i_fps'] = rgb_fps
+    if rgb_preview_size is not None:
+        rgb_settings.update({f'rgb.i_preview_{dimension}': rgb_preview_size
+                             for dimension in ('size', 'width', 'height')})
+    if rgb_settings:
+        current = get(rgb_settings)
+        missing = [name for name in rgb_settings if current.get(name) is None]
+        if missing:
+            raise RuntimeError(f'OAK-D does not expose {", ".join(missing)}')
+        changes = {name: value for name, value in rgb_settings.items() if current[name] != value}
+        if changes:
+            apply(changes)
+            if get(rgb_settings) != rgb_settings:
+                raise RuntimeError(f'OAK-D did not retain the configured RGB settings: {rgb_settings}')
+        print(f'OAK-D RGB settings verified: {rgb_settings}')
         return
 
     mode = 'camera.i_pipeline_type'
@@ -75,13 +82,16 @@ def configure(node, *, rgb_fps=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--rgb-fps', type=float, help='Set only the RGB frame rate instead of enabling stereo')
+    parser.add_argument('--rgb-preview-size', type=int, help='Set the square RGB preview width and height')
     args = parser.parse_args(remove_ros_args()[1:])
     if args.rgb_fps is not None and (not math.isfinite(args.rgb_fps) or args.rgb_fps <= 0):
         parser.error('--rgb-fps must be positive and finite')
+    if args.rgb_preview_size is not None and args.rgb_preview_size <= 0:
+        parser.error('--rgb-preview-size must be positive')
     rclpy.init()
     node = rclpy.create_node('r32_configure_oakd')
     try:
-        configure(node, rgb_fps=args.rgb_fps)
+        configure(node, rgb_fps=args.rgb_fps, rgb_preview_size=args.rgb_preview_size)
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
