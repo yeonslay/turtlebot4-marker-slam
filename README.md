@@ -5,20 +5,32 @@
 </p>
 
 <p align="center">
-  국민대학교 운영체제의 실제 2조 · TurtleBot4 · ROS 2 Jazzy
+  <img src="https://img.shields.io/badge/ROS_2-Jazzy-22314E?logo=ros&logoColor=white" alt="ROS 2 Jazzy">
+  <img src="https://img.shields.io/badge/Ubuntu-24.04-E95420?logo=ubuntu&logoColor=white" alt="Ubuntu 24.04">
+  <img src="https://img.shields.io/badge/Robot-TurtleBot4-3A7D44" alt="TurtleBot4">
+  <img src="https://img.shields.io/badge/Navigation-SLAM_Toolbox_%2B_Nav2-4A6FA5" alt="SLAM Toolbox와 Nav2">
+  <img src="https://img.shields.io/badge/Vision-OpenCV_ArUco-5C3EE8?logo=opencv&logoColor=white" alt="OpenCV ArUco">
 </p>
 
 <p align="center">
   <a href="#실기-시연">실기 시연</a> ·
-  <a href="#설치와-실행">설치와 실행</a> ·
   <a href="#동작-방식">동작 방식</a> ·
+  <a href="#설치와-실행">설치와 실행</a> ·
   <a href="#저장소-구성">저장소 구성</a>
+</p>
+
+<p align="center">
+  <a href="docs/assets/demo.mp4"><img src="docs/assets/demo.webp" width="860" alt="로봇 카메라 화면과 실시간으로 넓어지는 SLAM 지도를 나란히 재생한 시연 영상. 로봇이 마커 ID 2, 1, 3을 차례로 찾는다."></a>
+</p>
+<p align="center">
+  <sub>실기 주행을 빠르게 재생한 화면입니다. 그림을 누르면 <a href="docs/assets/demo.mp4">전체 영상(MP4)</a>으로 이동합니다. 사람 얼굴은 모자이크 처리했습니다.</sub>
 </p>
 
 ## 실기 시연
 
-2026년 12월 15일 자율주행스튜디오에서 사전 지도 없이 출발해 **4분 43.43초**에 세 마커를 모두 확정하고
-접근했습니다. 최종 지도와 좌표를 저장한 뒤 정지를 확인했습니다.
+| 찾은 마커 | 걸린 시간 | 주행 거리 | 지도 해상도 |
+|:---:|:---:|:---:|:---:|
+| **3 / 3** | **4분 43초** | **47.4 m** | **5 cm** |
 
 <p align="center">
   <img src="docs/assets/studio-map.png" width="420" alt="시연에서 저장한 최종 SLAM 지도에 실제 주행 경로와 마커 ID 1, 2, 3을 표시한 그림">
@@ -33,30 +45,23 @@
 | ID 1 | 2분 00.43초 | (−0.874, 9.538) m |
 | ID 3 | 4분 43.43초 | (−0.140, −5.254) m |
 
-주행 거리 47.36m는 오도메트리 기준입니다. 지도 해상도는 한 칸에 5cm입니다.
+주행 거리는 오도메트리 기준이며, 좌표의 원점은 출발 위치입니다.
 
 ## 동작 방식
 
-**LiDAR로 지도를 작성하고, RGB로 마커가 붙은 면을 확인합니다.** 탐색기는 지도 경계의 프런티어와 아직
-카메라로 보지 않은 벽·상자 면을 다음 관측 후보로 비교합니다. Nav2가 최신 비용 지도에서 주행 경로를 만듭니다.
+평소에는 탐색하며 지도를 넓히고, 마커가 보이면 탐색을 멈추고 그쪽으로 갑니다. 이 전환은 `mission` 노드가 결정합니다.
 
-```mermaid
-flowchart LR
-    L["2D LiDAR · 오도메트리"] --> S["SLAM Toolbox"]
-    S --> P["프런티어 · 미관측 면 탐색"]
-    P --> N["Nav2 · NavFn + MPPI"]
-    C["OAK-D RGB"] --> A["OpenCV ArUco"]
-    L --> A
-    A --> R["방향 후보 · 지도 좌표 확정"]
-    R --> P
-    S --> F["RViz · 지도와 마커 좌표"]
-    R --> F
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/system-dark.png">
+  <img src="docs/assets/system-light.png" width="100%" alt="시스템 구성도. 오도메트리와 LiDAR로 지도를 만들고 카메라와 LiDAR로 마커를 인식한다. mission 노드는 후보 찾기, 목표 선택, 이동, 관측으로 이어지는 탐색을 반복하다가 같은 마커 ID가 두 번 읽히면 주행을 취소하고, 마커로 다가가 정지 후 측정해 좌표를 확정한다. 세 개를 모두 찾으면 저장하고 종료하며, 아니면 탐색으로 돌아간다. 이동 목표는 Nav2가 받아 로봇을 움직인다.">
+</picture>
 
-- **탐색**은 새로 볼 수 있는 면과 지도 확장 보상을 이동 시간과 함께 비교합니다. 이미 살핀 벽의 반복 관측을
-  줄이고, 상자의 가려진 면을 후보로 남깁니다.
-- **마커 인식**은 같은 ID가 비슷한 방향에서 반복 판독될 때 접근을 시작합니다. 카메라 방향과 LiDAR로 측정한
-  부착면을 연결해 지도 좌표를 추정하고, 정지한 상태에서 여러 표본으로 확정합니다.
+- **탐색**은 지도 경계와 아직 카메라로 보지 않은 벽·상자 면을 후보로 삼고, 새로 볼 수 있는 양을 이동 시간과 비교해
+  목표를 고릅니다. 좁은 통로에서는 앞으로 계속 나아가는 길을 먼저 검토합니다.
+- **마커 접근**은 같은 ID가 비슷한 방향에서 두 번 읽히면 시작합니다. 가던 목표를 취소하고 마커 쪽으로 조금씩 다가가며,
+  도중에 마커를 놓치면 탐색으로 돌아갑니다.
+- **좌표 확정**은 로봇이 멈춘 상태에서 합니다. 카메라로 잰 방향과 LiDAR로 잰 면이 만나는 점을 여러 번 구해 서로
+  일치할 때 저장합니다.
 - **결과 기록**은 최종 SLAM 지도와 마커 좌표를 저장하고, RGB·LiDAR·오도메트리와 경로를 ROS bag에 남깁니다.
 
 ## 설치와 실행
