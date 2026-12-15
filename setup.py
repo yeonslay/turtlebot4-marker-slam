@@ -6,7 +6,7 @@ setup(
     data_files=[
         ('share/ament_index/resource_index/packages', ['resources/osp_project']),
         ('share/osp_project', ['package.xml', 'README.md']),
-        ('share/osp_project/resources', ['resources/mission.yaml', 'resources/mission_r14_candidate.yaml',
+        ('share/osp_project/resources', ['resources/mission.yaml',
          'resources/mission_r32_hardware.yaml', 'resources/navigate_to_pose_replan.xml',
          'resources/mission.launch.py', 'resources/mission.rviz', 'resources/simulation.launch.py',
          'resources/simulation.yaml', 'resources/demo_simulation.yaml', 'resources/demo_mixed_simulation.yaml',

@@ -10,7 +10,10 @@ run/
 # Large historical artifacts and immutable distribution snapshots
 /archive/
 /releases/
-/docs/
+/docs/*
+!/docs/hardware.md
+!/docs/simulation.md
+!/docs/assets/
 /VALIDATION.md
 
 # Local credentials and editor/OS state
