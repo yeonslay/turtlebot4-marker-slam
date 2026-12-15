@@ -20,13 +20,15 @@
 </p>
 
 <p align="center">
-  <a href="docs/assets/demo.mp4"><img src="docs/assets/demo.webp" width="860" alt="로봇 카메라 화면과 실시간으로 넓어지는 SLAM 지도를 나란히 재생한 시연 영상. 로봇이 마커 ID 2, 1, 3을 차례로 찾는다."></a>
+  <a href="#실기-시연"><img src="docs/assets/demo.webp" width="860" alt="로봇 카메라 화면과 실시간으로 넓어지는 SLAM 지도를 나란히 재생한 시연 영상. 로봇이 마커 ID 2, 1, 3을 차례로 찾는다."></a>
 </p>
 <p align="center">
-  <sub>실기 주행을 빠르게 재생한 화면입니다. 그림을 누르면 <a href="docs/assets/demo.mp4">전체 영상(MP4)</a>으로 이동합니다. 사람 얼굴은 모자이크 처리했습니다.</sub>
+  <sub>실기 주행을 빠르게 재생한 화면입니다. 전체 영상은 바로 아래에서 볼 수 있습니다. 사람 얼굴은 모자이크 처리했습니다.</sub>
 </p>
 
 ## 실기 시연
+
+https://github.com/user-attachments/assets/943d7568-8433-4f76-9014-6b46d45eb315
 
 | 찾은 마커 | 걸린 시간 | 주행 거리 | 지도 해상도 |
 |:---:|:---:|:---:|:---:|
